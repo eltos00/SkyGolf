@@ -25,11 +25,12 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install pillow
       - run: npm ci
-      # 只用公開連線資訊（Repository Variables）；未設定時線上功能自動停用
+      # 只用飛天高球專屬 Supabase 的公開連線資訊（publishable key 本來就會出現在前端）
+      # 可用 Repository Variables 覆蓋；Service Role Key 絕不放這裡
       - run: npm run build
         env:
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || 'https://gryaulrcrxqeftiqewwi.supabase.co' }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_-cGb7q3Oy8OtN_NA6JjJXA__hoe2Nhv' }}
       - uses: actions/upload-pages-artifact@v3
         with: { path: dist }
 
