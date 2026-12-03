@@ -28,10 +28,10 @@
 
 ## 3. 資料庫（`supabase/migrations/0001_sg_core.sql`）
 
+RLS 輔助函式 `sg_is_member`、`sg_match_room` 放在 `sg_private` schema（migration 0002；不經 REST 暴露，只給 authenticated 在 policy 內使用）。
+
 | 資料表 | 內容 | 客戶端權限 |
 |---|---|---|
-RLS 輔助函式 `sg_is_member`、`sg_match_room` 放在 `sg_private` schema（不經 REST 暴露，只給 authenticated 在 policy 內使用）。
-
 | `sg_profiles` | 暱稱、角色 | 自己可讀／新增；只可改 `nickname`、`char_id` |
 | `sg_rooms` | 6 碼房號（不含易混淆字元）、房主、公開與否、狀態 | 成員可讀 |
 | `sg_room_members` | 座位、準備狀態、角色 | 成員可讀 |
@@ -107,8 +107,8 @@ match_finish → 結算畫面（勝利 +300 金幣）→ 回到房間／再戰
 - [ ] Authentication → Sign In / Providers → 開啟 Allow anonymous sign-ins（使用者手動）
 - [x] 套用 migration 0001、0002；部署 sg-room、sg-match、sg-shot
 - [x] 允許來源：程式內建 `https://eltos00.github.io` 與 localhost；其他網域用 Secret `SG_ALLOWED_ORIGINS`（支援 `https://*.example.com`）
-- [x] 前端公開連線資訊：GitHub Repository Variables `VITE_SUPABASE_URL`、`VITE_SUPABASE_PUBLISHABLE_KEY`；本機 `.env.local`（不提交）
-- [ ] GitHub Pages：私人儲存庫需 GitHub Pro 以上方案才能開 Pages，否則需改公開或改用其他靜態主機
+- [x] 前端公開連線資訊：`pages.yml` 內建飛天高球專屬專案的 URL 與 publishable key（可用 Repository Variables 覆蓋）；本機 `.env.local`（不提交）
+- [ ] GitHub Pages：Actions 建置成功，但部署回 404（Pages 尚未啟用）。私人儲存庫需 GitHub Pro 以上方案才能開 Pages，否則需改公開或改用其他靜態主機
 - [ ] 兩台真實裝置（含 vivo X200 Pro）跨網路對戰：建房、邀請連結、輪流擊球、切背景／斷網重連、離開判負
 - [ ] 排程 `sg_cleanup()`（pg_cron，清理過期房間與頻率紀錄）
 
