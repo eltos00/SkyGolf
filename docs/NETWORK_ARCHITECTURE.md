@@ -3,7 +3,9 @@
 > 狀態（2026-12-03）：專屬 Supabase 專案 `skygolf`（ref `gryaulrcrxqeftiqewwi`，東京 ap-northeast-1）已建立；
 > migration 0001、0002 已套用；Edge Functions `sg-room`、`sg-match`、`sg-shot` 已部署（verify_jwt 開啟）。
 > 本機資料庫邏輯測試 26/26 通過；Edge Function 打包檔在 Node 模擬環境驗證過擊球結果與前端一致、非白名單來源回 403。
-> **尚未完成：開啟匿名登入（需在 Supabase 後台手動開）、GitHub Pages 部署、兩台真實裝置跨網路驗收。**
+> 匿名登入已開啟；儲存庫改為公開，GitHub Pages 已上線：https://eltos00.github.io/SkyGolf/
+> 線上煙霧測試（從 Pages 網域實際呼叫）：匿名登入 → 建房 → 加入 → 準備 → 開始 → 伺服器擊球（PERFECT，首桿約 2.9 秒含冷啟動）→ 同 shotId 重送只算一次 → 輪到對手 → 離開，全部成功。
+> **尚未完成：兩台真實裝置在遊戲畫面中跨網路對戰驗收。**
 > 注意：claude.ai 的 artifact 頁面禁止連線到外部網站，線上對戰只能在 GitHub Pages（或本機 `npm run dev`）上使用。
 
 ## 1. 總覽
@@ -104,11 +106,11 @@ match_finish → 結算畫面（勝利 +300 金幣）→ 回到房間／再戰
 
 ### 尚未完成（部署後才能做）
 - [x] 建立專屬 Supabase 專案 `skygolf`
-- [ ] Authentication → Sign In / Providers → 開啟 Allow anonymous sign-ins（使用者手動）
+- [x] Authentication → Sign In / Providers → 開啟 Allow anonymous sign-ins
 - [x] 套用 migration 0001、0002；部署 sg-room、sg-match、sg-shot
 - [x] 允許來源：程式內建 `https://eltos00.github.io` 與 localhost；其他網域用 Secret `SG_ALLOWED_ORIGINS`（支援 `https://*.example.com`）
 - [x] 前端公開連線資訊：`pages.yml` 內建飛天高球專屬專案的 URL 與 publishable key（可用 Repository Variables 覆蓋）；本機 `.env.local`（不提交）
-- [ ] GitHub Pages：Actions 建置成功，但部署回 404（Pages 尚未啟用）。私人儲存庫需 GitHub Pro 以上方案才能開 Pages，否則需改公開或改用其他靜態主機
+- [x] GitHub Pages：儲存庫改公開，Source = GitHub Actions，https://eltos00.github.io/SkyGolf/
 - [ ] 兩台真實裝置（含 vivo X200 Pro）跨網路對戰：建房、邀請連結、輪流擊球、切背景／斷網重連、離開判負
 - [ ] 排程 `sg_cleanup()`（pg_cron，清理過期房間與頻率紀錄）
 
