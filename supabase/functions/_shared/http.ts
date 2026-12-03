@@ -1,7 +1,7 @@
 // Edge Functions 共用：CORS、請求 ID、錯誤分類、身分驗證、service_role 用戶端
 import { createClient, type SupabaseClient } from 'jsr:@supabase/supabase-js@2';
 
-const DEFAULT_ORIGINS = ['https://eltos00.github.io', 'http://localhost:5173', 'http://localhost:4173', 'http://127.0.0.1:5173', 'http://127.0.0.1:4173'];
+const DEFAULT_ORIGINS = ['https://skygolf.dpdns.org', 'https://eltos00.github.io', 'http://localhost:5173', 'http://localhost:4173', 'http://127.0.0.1:5173', 'http://127.0.0.1:4173'];
 /** 允許的來源：環境變數 SG_ALLOWED_ORIGINS（逗號分隔，例如 https://eltos00.github.io）＋本機開發 */
 export function allowedOrigins(): string[] {
   const env = (Deno.env.get('SG_ALLOWED_ORIGINS') || '').split(',').map(s => s.trim()).filter(Boolean);
