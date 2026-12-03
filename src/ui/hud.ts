@@ -142,9 +142,12 @@ export class Hud {
     if (v + t === this.lastWind) return;
     this.lastWind = v + t; this.windVal.textContent = v; this.windArrow.style.transform = t;
   }
-  setBoard(rows: { name: string; avatar: string; score: string; me?: boolean }[]) {
-    this.board.innerHTML = rows.map((r, i) => `<div class="row ${r.me ? 'me' : ''}"><span class="rk">${i + 1}</span><img src="${r.avatar}"><span class="nm">${r.name}</span><b>${r.score}</b></div>`).join('');
+  setBoard(rows: { name: string; avatar: string; score: string; me?: boolean; cur?: boolean; cpu?: boolean }[]) {
+    const multi = rows.length > 1;
+    const html = rows.map((r, i) => `<div class="row ${r.me ? 'me' : ''} ${r.cpu ? 'cpu' : ''} ${multi ? (r.cur ? 'cur' : 'idle') : ''}"><span class="rk">${i + 1}</span><span class="av"><img src="${r.avatar}"></span><span class="nm">${r.name}</span><b>${r.score}</b>${multi && r.cur ? '<i class="turn-tag">出手</i>' : ''}</div>`).join('');
+    if (html !== this.lastBoard) { this.lastBoard = html; this.board.innerHTML = html; }
   }
+  private lastBoard = '';
   setDist(toHole: number, elev: number, rec: string, est: number, unitYd = true) {
     const k = unitYd ? 1.0936 : 1, u = unitYd ? 'yd' : 'm';
     this.dist.innerHTML = `<div class="r1"><span>距離球洞</span><b>${(toHole * k).toFixed(0)}<small>${u}</small></b></div>
@@ -193,11 +196,14 @@ export class Hud {
     if (x === null) { this.pin.style.display = 'none'; return; }
     this.pin.style.display = 'block'; this.pin.style.left = x + 'px'; this.pin.style.top = y + 'px';
   }
-  setMarker(x: number | null, y = 0, text = '', sub = '') {
+  /** hue：落點與球洞距離換算的色相（近＝青綠、遠＝橘紅），每 6° 一階，只有變化時才寫入 */
+  setMarker(x: number | null, y = 0, text = '', sub = '', hue = 40) {
     if (x === null) { this.marker.style.display = 'none'; return; }
     this.marker.style.display = 'block'; this.marker.style.left = x + 'px'; this.marker.style.top = y + 'px';
+    const hq = Math.round(hue / 6) * 6;
+    if (hq !== this.lastHue) { this.lastHue = hq; this.marker.style.setProperty('--h', String(hq)); }
     const html = text + (sub ? `<small>${sub}</small>` : '');
     if (html !== this.lastMarker) { this.lastMarker = html; this.markerTxt.innerHTML = html; }   // 內容不變不重寫 DOM，避免每幀重排
   }
-  private lastMarker = ''; private lastWind = '';
+  private lastMarker = ''; private lastWind = ''; private lastHue = -1;
 }

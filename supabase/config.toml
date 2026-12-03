@@ -1,0 +1,13 @@
+# 《飛天高球》Supabase 專案設定（飛天高球專屬專案，與其他專案完全隔離）
+project_id = "skygolf"
+
+[auth]
+# 訪客登入：需在 Dashboard → Authentication → Sign In / Providers 開啟「Anonymous sign-ins」
+enable_anonymous_sign_ins = true
+
+[functions.sg-room]
+verify_jwt = true
+[functions.sg-match]
+verify_jwt = true
+[functions.sg-shot]
+verify_jwt = true

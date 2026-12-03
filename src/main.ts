@@ -1,9 +1,16 @@
+import './fonts.css';
 import './style.css';
 import { loadSave, writeSave, SaveData, expToNext, titleFor } from './save';
 import { CHARACTERS, charById } from './data/gameData';
 import { buildSelect } from './ui/select';
 import { loadCourse } from './game/course';
-import type { Round, HoleResult } from './game/round';
+import type { Round, HoleResult, VersusConfig, CpuLevel } from './game/round';
+// 電腦程度名稱（與 round.ts 的 CPU_LEVEL 一致；此處不靜態匯入 round 以保留分包載入）
+const CPU_LEVEL_NAME = (l: CpuLevel | 'online') => ({ easy: '簡單', normal: '普通', hard: '困難', online: '線上' })[l];
+import type { OnlineRoom, Snapshot } from './net/online';
+// 線上功能是否已設定（只讀環境變數，不在這裡載入 Supabase，以保持首頁輕量；線上模組按需載入）
+const ONLINE_READY = !!(import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY);
+let onlineRoom: OnlineRoom | null = null;
 import type { AtlasDef } from './game/sprite';
 import * as A from './audio';
 import { assets } from './assets';
@@ -148,15 +155,15 @@ function randName() {
 // ---------- 大廳 ----------
 function showLobby() {
   disposeRound();
-  const play = () => startHole();
+  const play = () => startHole();   // 快速開始＝訓練模式（單人）
   lastScreen = showLobby;
   const { st, v } = screenStage('lobby', [
     { id: 'quick', label: '快速開始', on: play },
     { id: 'tour', label: '單人巡迴賽', on: soon('單人巡迴賽') },
-    { id: 'multi', label: '多人對戰', on: soon('多人對戰') },
+    { id: 'multi', label: '多人對戰', on: () => showVersusMenu() },
     { id: 'tourn', label: '錦標賽', on: soon('錦標賽') },
     { id: 'chal', label: '球場挑戰', on: soon('球場挑戰') },
-    { id: 'match', label: '比洞賽', on: soon('比洞賽') },
+    { id: 'match', label: '比洞賽', on: () => showVersusMenu() },
     { id: 'team', label: '團隊對戰', on: soon('團隊對戰') },
     { id: 'hio', label: '一桿進洞', on: soon('一桿進洞挑戰') },
     { id: 'practice', label: '練習場', on: () => startHole(true) },
@@ -253,27 +260,77 @@ function showRecords() {
     <div><span>碧海晴灣 H1 最佳</span><b>${best ? best + ' 桿' : '—'}</b></div><div><span>最遠開球</span><b>${s.longest ? (s.longest * 1.0936).toFixed(0) + ' yd' : '—'}</b></div></div>`);
 }
 
+// ---------- 對戰電腦選單 ----------
+function showVersusMenu() {
+  const me = charById(save.charId);
+  const pool = CHARACTERS.filter(c => c.artReady && c.id !== me.id);
+  let level: CpuLevel = (save.settings as any).cpuLevel || 'normal';
+  let cpuId = 'random';
+  modal('多人對戰', `
+    <div class="vs-modes">
+      <div class="vs-card on"><b>對戰電腦</b><small>與電腦球手輪流擊球，桿數少者獲勝</small></div>
+      <div class="vs-card net ${ONLINE_READY ? '' : 'dis'}"><b>線上對戰</b><small>${ONLINE_READY ? '與真人玩家輪流擊球（建立或加入房間）' : '伺服器設定未完成（單人模式不受影響）'}</small></div>
+    </div>
+    <h4 class="vs-h">電腦程度</h4>
+    <div class="row4 vs-level">${(['easy', 'normal', 'hard'] as CpuLevel[]).map(l => `<div class="pbtn ${l === level ? 'sel' : ''}" data-lv="${l}">${CPU_LEVEL_NAME(l)}</div>`).join('')}<div class="pbtn gold" id="vs-go">開始對戰</div></div>
+    <h4 class="vs-h">對手</h4>
+    <div class="vs-opp">
+      <div class="vs-av sel" data-cpu="random"><span>隨機</span></div>
+      ${pool.map(c => `<div class="vs-av" data-cpu="${c.id}" title="${c.name}"><img src="${c.avatar}" alt=""><span>${c.name}</span></div>`).join('')}
+    </div>`,
+    (m) => {
+      m.addEventListener('pointerup', e => {
+        const t = e.target as HTMLElement;
+        const lv = t.closest('[data-lv]') as HTMLElement | null;
+        if (lv) { level = lv.dataset.lv as CpuLevel; m.querySelectorAll('[data-lv]').forEach(x => x.classList.toggle('sel', x === lv)); A.sfxTick(); return; }
+        const op = t.closest('[data-cpu]') as HTMLElement | null;
+        if (op) { cpuId = op.dataset.cpu!; m.querySelectorAll('[data-cpu]').forEach(x => x.classList.toggle('sel', x === op)); A.sfxTick(); return; }
+        if (t.closest('.vs-card.net')) { m.remove(); showOnlineLobby(); return; }
+        if (t.closest('#vs-go')) {
+          (save.settings as any).cpuLevel = level; writeSave(save);
+          const id = cpuId === 'random' ? pool[Math.floor(Math.random() * pool.length)].id : cpuId;
+          m.remove(); A.sfxTick(true);
+          startHole(false, { cpuId: id, level });
+        }
+      });
+    });
+}
+
 // ---------- 比賽 ----------
 let atlasCache: AtlasDef | null = null; let atlasFor = '';
-async function startHole(practice = false) {
+let lastMode: { practice: boolean; vs?: VersusConfig } = { practice: false };
+async function startHole(practice = false, vs?: VersusConfig, online?: OnlineRoom) {
   disposeRound();
-  app.innerHTML = '<div class="loading" style="background-image:linear-gradient(180deg,rgba(0,0,0,0) 70%,rgba(6,30,70,.45)),url(art/ui/loading_bihai.webp)"><div class="ld-glow"><div class="ld-logo" style="background-image:url(art/ui/logo_mid.webp)"></div></div><div class="ld-bar"><i></i></div><p>正在前往 碧海晴灣…</p></div>';
+  lastMode = { practice, vs };
+  const title = online ? `線上對戰：房間 ${online.snap!.room.code}` : vs ? `對戰電腦：${charById(vs.cpuId).name}（${CPU_LEVEL_NAME(vs.level)}）` : practice ? '練習場' : '訓練模式';
+  app.innerHTML = `<div class="loading" style="background-image:linear-gradient(180deg,rgba(0,0,0,0) 70%,rgba(6,30,70,.45)),url(art/ui/loading_bihai.webp)"><div class="ld-glow"><div class="ld-logo" style="background-image:url(art/ui/logo_mid.webp)"></div></div><div class="ld-bar"><i></i></div><p>${title}　正在前往 碧海晴灣…</p></div>`;
   const [{ Round }, course] = await Promise.all([import('./game/round'), loadCourse('bihai')]);
   // 本場人物：載入該角色專屬動畫設定，並在進入球場前預先下載揮桿圖集（揮桿期間不臨時下載）
-  const ch = charById(save.charId);
+  // 線上：使用伺服器記錄的出戰角色
+  const myOnline = online?.snap?.players?.find(p => p.user_id === online.uid);
+  const ch = charById(myOnline?.char_id || save.charId);
   if (!atlasCache || atlasFor !== ch.id) { atlasCache = await (await fetch(ch.anim)).json(); atlasFor = ch.id; }
   // 只預載本場出戰角色（不預載全部 12 名角色動畫）；經資源管理器去重
   await assets.init();
-  await assets.preload([atlasCache!.atlas], 'hole');
+  // 對戰電腦：同時預載對手角色的動畫（只載入雙方實際出戰角色）
+  let cpuAtlas: AtlasDef | null = null;
+  if (vs) cpuAtlas = await (await fetch(charById(vs.cpuId).anim)).json();
+  // 線上：預載雙方實際出戰角色
+  const netAtlases: Record<string, AtlasDef> = {};
+  if (online) for (const p of online.snap!.players || []) if (p.user_id !== online.uid && !netAtlases[p.char_id]) netAtlases[p.char_id] = await (await fetch(charById(p.char_id).anim)).json();
+  await assets.preload([atlasCache!.atlas, ...(cpuAtlas ? [cpuAtlas.atlas] : []), ...Object.values(netAtlases).map(a => a.atlas)], 'hole');
   await new Promise(r => setTimeout(r, 30));
   app.innerHTML = '';
   const canvas = el('canvas', 'game-canvas', app) as HTMLCanvasElement;
   const hudHost = el('div', 'hud-host', app);
-  round = new Round(canvas, hudHost, course, 0, atlasCache!, save, (r) => showResult(r), () => showLobby());
+  round = new Round(canvas, hudHost, course, 0, atlasCache!, save, (r) => showResult(r), () => { if (online) { online.leave(); onlineRoom = null; } showLobby(); });
   if (practice) round.enablePractice();
+  if (vs && cpuAtlas) round.setupVersus(vs, cpuAtlas);
+  if (online) round.setupOnline(online, netAtlases);
   (window as any).__round = round;
 }
-(window as any).__skygolfRestart = () => setTimeout(startHole, 0);
+(window as any).__skygolfRestart = () => setTimeout(() => startHole(lastMode.practice, lastMode.vs), 0);
+(window as any).__skygolfVersus = (cpuId: string, level: CpuLevel = 'normal') => startHole(false, { cpuId, level });
 (window as any).__skygolfLobby = () => showLobby();
 function disposeRound() { if (round) { round.dispose(); round = null; assets.release('hole'); swTrySkip(); } document.querySelectorAll('.overlay').forEach(o => o.remove()); }
 
@@ -281,6 +338,11 @@ function showResult(r: HoleResult) {
   const diff = r.strokes - r.par;
   let coins = 80 + Math.max(0, -diff) * 120 + r.perfects * 15 + r.skillUsed * 20 + (r.holeInOne ? 1000 : 0);
   if (r.name === 'GIVE UP') coins = 20;
+  // 對戰電腦獎勵：勝利依難度加成，平手少量
+  const vsr = r.versus;
+  const vsBonus = vsr ? (vsr.outcome === 'win' ? ({ easy: 100, normal: 200, hard: 350, online: 300 }[vsr.level] ?? 0) : vsr.outcome === 'draw' ? 60 : 0) : 0;
+  coins += vsBonus;
+  if (vsr) { const st = save.stats as any; st.vs = st.vs || { win: 0, lose: 0, draw: 0 }; st.vs[vsr.outcome]++; }
   const exp = 40 + Math.max(0, -diff) * 30 + r.perfects * 5 + (diff <= 0 ? 20 : 0);
   save.coins += coins; save.exp += exp;
   let up = 0;
@@ -301,6 +363,10 @@ function showResult(r: HoleResult) {
       <div class="res-badge"><div class="ho-rays"></div><div class="ho-ribbon"><span>${r.name}</span></div></div>
       <div class="res-strokes"><b>${r.strokes}</b><small>桿</small><i>${r.name === 'GIVE UP' ? '—' : diff === 0 ? 'E' : (diff > 0 ? '+' : '') + diff}</i></div>
       ${newBest ? '<div class="res-best">★ 新紀錄 NEW RECORD</div>' : ''}
+      ${vsr ? `<div class="res-vs o-${vsr.outcome}"><b>${{ win: 'WIN 勝利', lose: 'LOSE 落敗', draw: 'DRAW 平手' }[vsr.outcome]}</b>
+        <div class="vs-line"><span>${save.name}</span><i>${r.name === 'GIVE UP' ? '棄權' : r.strokes + ' 桿'}</i></div>
+        <div class="vs-line"><img src="${vsr.cpuAvatar}" alt=""><span>${vsr.level === 'online' ? vsr.cpuName + '（線上）' : `電腦 ${vsr.cpuName}（${CPU_LEVEL_NAME(vsr.level)}）`}</span><i>${vsr.cpuResult === 'GIVE UP' ? '棄權' : vsr.cpuStrokes + ' 桿'}</i></div>
+        ${vsBonus ? `<small>對戰獎勵 +${vsBonus} 金幣</small>` : ''}</div>` : ''}
     </div>
     <div class="res-right">
       <div class="res-stats">
@@ -320,7 +386,13 @@ function showResult(r: HoleResult) {
     const step = (t: number) => { const k = Math.min(1, (t - t0) / 900); b.textContent = '+' + Math.round(to * (1 - Math.pow(1 - k, 3))).toLocaleString(); if (k < 1) requestAnimationFrame(step); };
     requestAnimationFrame(step);
   });
-  ov.querySelector('#again')!.addEventListener('pointerup', () => startHole());
+  ov.querySelector('#again')!.addEventListener('pointerup', () => startHole(lastMode.practice, lastMode.vs));
+  if (vsr) (ov.querySelector('#again') as HTMLElement).textContent = vsr.level === 'online' ? '回到房間' : '再戰一場';
+  if (vsr?.level === 'online' && onlineRoom) {
+    const again = ov.querySelector('#again') as HTMLElement;
+    const fresh = again.cloneNode(true) as HTMLElement; again.replaceWith(fresh);
+    fresh.addEventListener('pointerup', () => { disposeRound(); showLobby(); showOnlineRoom(onlineRoom!); });
+  }
   ov.querySelector('#lobby')!.addEventListener('pointerup', () => showLobby());
 }
 
@@ -352,3 +424,78 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     } catch { /* 內嵌預覽等環境不允許 Service Worker：直接走網路 */ }
   });
 }
+
+// ---------- 線上對戰：大廳／房間 ----------
+const ERR = (e: any) => onlineRoom?.errText(e) || e?.message || '連線失敗';
+async function showOnlineLobby(code?: string) {
+  if (!ONLINE_READY) { toast('線上對戰伺服器設定未完成'); return; }
+  const { OnlineRoom: OR } = await import('./net/online');
+  if (onlineRoom) { showOnlineRoom(onlineRoom); return; }
+  // 重新整理後自動回到原房間（伺服器辨識同一玩家，不會佔新座位）
+  if (!code) { const r = await OR.resume(save.name, save.charId); if (r) { onlineRoom = r; showOnlineRoom(r); return; } }
+  modal('線上對戰', `
+    <p class="note">以訪客身分連線（每台裝置是獨立玩家）。出戰角色：<b>${charById(save.charId).name}</b>　暱稱：<b>${save.name}</b></p>
+    <div class="row4 net-row"><div class="pbtn gold" id="n-create">建立房間</div><label class="opt"><input type="checkbox" id="n-pub"> 公開房間</label>
+      <input id="n-code" class="net-code" maxlength="6" placeholder="房間代碼" value="${code || ''}"><div class="pbtn" id="n-join">加入</div></div>
+    <h4 class="vs-h">公開房間 <span class="pbtn mini" id="n-ref">重新整理</span></h4>
+    <div class="net-list" id="n-list"><small>讀取中…</small></div>`,
+    (m) => {
+      const list = m.querySelector('#n-list') as HTMLElement;
+      const loadList = async () => {
+        const { call } = await import('./net/api');
+        const r = await call<any[]>('sg-room', { action: 'list' });
+        list.innerHTML = !r.ok ? `<small>${r.error.message}</small>` : r.data.length ? r.data.map(x => `<div class="net-item" data-code="${x.code}"><b>${x.code}</b><span>${x.host} 的房間</span><i>${x.players}/${x.max}</i></div>`).join('') : '<small>目前沒有公開房間</small>';
+      };
+      loadList();
+      const enter = async (kind: 'create' | 'join', c?: string) => {
+        toast(kind === 'create' ? '建立房間中…' : '加入房間中…');
+        const r = await OR.enter(kind, { code: c, nickname: save.name, charId: save.charId, isPublic: (m.querySelector('#n-pub') as HTMLInputElement).checked });
+        if (r.error) { toast(ERR(r.error)); return; }
+        onlineRoom = r.room!; m.remove(); showOnlineRoom(onlineRoom);
+      };
+      m.addEventListener('pointerup', e => {
+        const t = e.target as HTMLElement;
+        if (t.closest('#n-create')) enter('create');
+        else if (t.closest('#n-join')) enter('join', (m.querySelector('#n-code') as HTMLInputElement).value.trim());
+        else if (t.closest('#n-ref')) loadList();
+        else { const it = t.closest('[data-code]') as HTMLElement | null; if (it) enter('join', it.dataset.code); }
+      });
+      if (code) enter('join', code);
+    });
+}
+function showOnlineRoom(room: OnlineRoom) {
+  document.querySelectorAll('.overlay.net-room').forEach(o => o.remove());
+  const ov = el('div', 'overlay net-room', app);
+  const render = (s: Snapshot) => {
+    const me = s.members.find(x => x.user_id === room.uid);
+    const all = s.members.length >= 2 && s.members.every(x => x.ready || x.user_id === s.room.host_id);
+    const link = `${location.origin}${location.pathname}#room=${s.room.code}`;
+    ov.innerHTML = `<div class="gpanel"><h3>線上房間 <small>${s.room.status === 'playing' ? '比賽中' : s.room.status === 'finished' ? '比賽結束' : '等待中'}</small></h3>
+      <div class="net-codebox"><span>房間代碼</span><b>${s.room.code}</b><div class="pbtn mini" id="r-copy">複製邀請連結</div></div>
+      <div class="net-members">${[0, 1].map(seat => { const x = s.members.find(mm => mm.seat === seat); return x ? `<div class="net-mem ${x.ready || x.user_id === s.room.host_id ? 'ok' : ''}"><img src="${charById(x.char_id).avatar}"><b>${x.nickname}</b><small>${x.user_id === s.room.host_id ? '房主' : x.ready ? '已準備' : '未準備'}${x.user_id === room.uid ? '（你）' : ''}</small></div>` : '<div class="net-mem empty"><b>等待對手加入…</b><small>分享房間代碼或邀請連結</small></div>'; }).join('<i class="net-vs">VS</i>')}</div>
+      <div class="row4">
+        ${room.isHost ? `<div class="pbtn gold ${all ? '' : 'off'}" id="r-start">${s.room.status === 'finished' ? '再戰一場' : '開始比賽'}</div>` : `<div class="pbtn gold" id="r-ready">${me?.ready ? '取消準備' : '準備'}</div>`}
+        <div class="pbtn" id="r-leave">離開房間</div>
+      </div>
+      <p class="note">連線狀態：<span id="r-conn">${({ online: '已連線', connecting: '連線中…', reconnecting: '重新連線中…', offline: '離線' } as any)[room.state]}</span>　線上對戰不開放特殊球技與道具，桿數少者獲勝。</p></div>`;
+    (ov as any)._link = link;
+  };
+  room.onSnapshot = render;
+  room.onConn = (st) => { const c = ov.querySelector('#r-conn'); if (c) c.textContent = ({ online: '已連線', connecting: '連線中…', reconnecting: '重新連線中…', offline: '離線' } as any)[st]; };
+  room.onEvent = (e) => {
+    if (e.type === 'match_start') { ov.remove(); room.refresh().then(() => startHole(false, undefined, room)); return; }
+    if (['member_join', 'member_leave', 'member_ready', 'host_change', 'match_finish'].includes(e.type)) room.refresh();
+  };
+  render(room.snap!);
+  ov.addEventListener('pointerup', async e => {
+    const t = e.target as HTMLElement;
+    if (t.closest('#r-copy')) { try { await navigator.clipboard.writeText((ov as any)._link); toast('已複製邀請連結'); } catch { toast((ov as any)._link, 5000); } }
+    else if (t.closest('#r-ready')) { const me = room.me; const r = await room.ready(!me?.ready, save.charId); if (!r.ok) toast(ERR(r.error)); }
+    else if (t.closest('#r-start')) { const r = await room.startMatch(); if (!r.ok) toast(ERR(r.error)); }
+    else if (t.closest('#r-leave')) { await room.leave(); onlineRoom = null; ov.remove(); toast('已離開房間'); }
+  });
+  // 比賽進行中（重新整理後回來）→ 直接回到球場
+  if (room.snap?.room.status === 'playing') room.refresh().then(() => { if (room.snap?.match?.status === 'active') { ov.remove(); startHole(false, undefined, room); } });
+}
+// 邀請連結：#room=CODE
+addEventListener('load', () => { const m = /#room=([A-Z0-9]{6})/i.exec(location.hash); if (m) setTimeout(() => showOnlineLobby(m[1].toUpperCase()), 800); });

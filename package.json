@@ -1,6 +1,6 @@
 {
   "name": "sky-golf",
-  "version": "3.5.0",
+  "version": "3.7.0",
   "description": "",
   "main": "index.js",
   "scripts": {
@@ -14,19 +14,24 @@
     "assets:watch": "node scripts/optimize-assets.mjs watch",
     "prebuild": "node scripts/optimize-assets.mjs optimize",
     "postbuild": "node scripts/optimize-assets.mjs verify",
-    "perf:probe": "node tools/perf_probe.mjs http://localhost:4173/ docs/perf-probe.json"
+    "perf:probe": "node tools/perf_probe.mjs http://localhost:4173/ docs/perf-probe.json",
+    "test:net": "node scripts/sync-shared.mjs && tsx tools/net_db_test.ts",
+    "sync:shared": "node scripts/sync-shared.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "puppeteer-core": "^26.0.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
   },
   "dependencies": {
-    "@babylonjs/core": "^9.38.1"
+    "@babylonjs/core": "^9.38.1",
+    "@fontsource/iansui": "^5.3.1",
+    "@supabase/supabase-js": "^2.120.0"
   },
   "type": "module"
 }

@@ -20,8 +20,12 @@ npx tsx tools/autoplay.ts   # 自動化球洞可達性測試
 - `tools/crop_ui.py` 從參考美術裁切 HUD 按鈕
 
 ## 版本
-目前版本：V3.5（package.json 3.5.0）——12 名角色、晴羽背後視角測試、低功耗排程、WebP 美術管線。
-尚未實作：雙人線上對戰、玩家對電腦（AI 對手）。
+目前版本：V3.7（package.json 3.7.0）——12 名角色、晴羽背後視角測試、低功耗排程、WebP 美術管線、對戰電腦（簡單／普通／困難）、芫荽字型、落點距離色階、雙人線上對戰（程式完成，後端待部署）。
+大廳「快速開始」＝訓練模式（單人）；「多人對戰」／「比洞賽」→ 對戰電腦或線上對戰。
+線上對戰：Supabase（匿名登入＋Postgres RLS＋Edge Functions 權威物理＋Realtime），詳見 `docs/NETWORK_ARCHITECTURE.md`。未設定 `VITE_SUPABASE_URL`／`VITE_SUPABASE_PUBLISHABLE_KEY` 時線上按鈕顯示「線上設定未完成」，單人與對戰電腦不受影響。
+資料庫邏輯測試：`npm run test:net`（本機 PGlite，非跨裝置驗收）
+
+自動測試：`node tools/versus_test.mjs http://localhost:4173/ normal`（玩家回合以完美擊球代打，完整打完一洞並輸出結算）
 
 ## 美術資源
 - `public/`：正式部署用 WebP（由 `npm run assets:optimize` 產生）
@@ -30,7 +34,9 @@ npx tsx tools/autoplay.ts   # 自動化球洞可達性測試
 - `npm run assets:audit | optimize | verify | report | watch`
 
 ## 文件
-`docs/GAME_DESIGN.md`、`docs/ART_REQUESTS.md`、`docs/PERFORMANCE_OPTIMIZATION.md`、`docs/ASSET_OPTIMIZATION.md`
+`docs/GAME_DESIGN.md`、`docs/ART_REQUESTS.md`、`docs/PERFORMANCE_OPTIMIZATION.md`、`docs/ASSET_OPTIMIZATION.md`、`docs/NETWORK_ARCHITECTURE.md`
+
+字型：芫荽 Iansui（SIL OFL 1.1，`public/fonts/iansui/OFL.txt`）
 
 ## 環境變數
 複製 `.env.example` 為 `.env.local`。真實金鑰不可提交。
