@@ -1,0 +1,2 @@
+{ "name": "飛天高球 Sky Golf", "short_name": "飛天高球", "start_url": "./", "display": "fullscreen", "orientation": "landscape", "background_color": "#0b2246", "theme_color": "#0b2246",
+  "icons": [{ "src": "art/icon-512.png", "sizes": "512x512", "type": "image/png" }] }

@@ -1,0 +1,13 @@
+import puppeteer from 'puppeteer-core';
+const b = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader'] });
+const p = await b.newPage(); await p.setViewport({ width: 844, height: 390, hasTouch: true, isMobile: true });
+const errs=[]; p.on('pageerror', e=>errs.push(e.message));
+await p.goto('http://localhost:4173/', { waitUntil: 'load' });
+const click = async (label) => { const el = await p.$(`button[aria-label="${label}"]`); const bb = await el.boundingBox(); await p.mouse.click(bb.x+bb.width/2, bb.y+bb.height/2); await new Promise(r=>setTimeout(r,700)); };
+await new Promise(r=>setTimeout(r,800));
+await click('進入遊戲'); await click('星奈'); await click('確定選擇');
+await p.screenshot({ path: '/tmp/flow1.png' });
+await click('快速開始'); await new Promise(r=>setTimeout(r,12000));
+await p.screenshot({ path: '/tmp/flow2.png' });
+console.log('errors', errs, await p.evaluate(()=>[!!window.__round, localStorage.getItem('skygolf_save')?.slice(0,80)]));
+await b.close();

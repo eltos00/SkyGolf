@@ -1,0 +1,6 @@
+{
+ "說明": "tools/perf/limiter_test.mjs：極小場景只驗證排程，每狀態量測 3 秒的實際渲染次數／秒",
+ "balanced": { "aimIdle": 15.3, "aimActive": 30, "bar": 60.2, "swing": 30, "flight": 59.9, "stopped": 15, "paused": 10, "hidden": 0 },
+ "saver": { "aimIdle": 10, "aimActive": 20, "bar": 59.9, "swing": 30, "flight": 30, "stopped": 10, "paused": 5, "hidden": 0 },
+ "high": { "aimIdle": 30, "aimActive": 59.9, "bar": 59.9, "swing": 60, "flight": 60.3, "stopped": 30, "paused": 15, "hidden": 0 }
+}

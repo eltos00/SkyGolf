@@ -1,0 +1,24 @@
+# 美術資源驗收：正式建置與部署前檢查（任何必要錯誤都會讓此工作失敗並阻止部署）
+name: assets-check
+on:
+  push: { branches: [main] }
+  pull_request:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pillow
+      - run: npm ci
+      # 增量最佳化（已最佳化且未修改的檔案會依雜湊略過，不會重複有損壓縮）
+      - run: npm run assets:optimize
+      # 最佳化後若有檔案變動，代表有人提交了未經最佳化的美術 → 失敗並提示
+      - run: git diff --exit-code -- public src || (echo "::error::有未最佳化的美術或未更新的引用，請在本機執行 npm run assets:optimize 後再提交" && exit 1)
+      - run: npm run build          # postbuild 會執行 assets:verify，錯誤即中止
+      - run: npm run assets:report
+      - uses: actions/upload-artifact@v4
+        with: { name: asset-report, path: docs/asset-report.json }

@@ -1,0 +1,21 @@
+# 相依套件與建置成果（由 npm ci / npm run build 產生）
+node_modules/
+dist/
+*.tsbuildinfo
+
+# 私密設定：真實金鑰只放在本機 .env 或 GitHub／Supabase Secrets，絕不提交
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+supabase/.temp/
+supabase/.branches/
+
+# 系統與編輯器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+npm-debug.log*

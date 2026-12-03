@@ -1,0 +1,12 @@
+<!doctype html><html><body><canvas id="c" width="64" height="64"></canvas>
+<script type="module">
+// FPS 上限排程單元測試：極小場景（渲染成本趨近 0），只驗證 PerfManager 的排程是否依狀態限制 FPS、隱藏時停止
+import { Engine, Scene, FreeCamera, Vector3 } from '/src/game/bjs.ts';
+import { PerfManager } from '/src/game/perf.ts';
+const e = new Engine(document.getElementById('c'), false);
+const s = new Scene(e); new FreeCamera('c', new Vector3(0, 0, -5), s);
+let ticks = 0;
+const pm = new PerfManager(e, s, new URLSearchParams(location.search).get('mode') || 'balanced', () => { ticks++; });
+pm.start();
+window.__pm = pm; window.__ticks = () => ticks;
+</script></body></html>

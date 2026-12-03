@@ -1,0 +1,28 @@
+// Babylon.js 精簡匯入（tree-shaking）
+export { Engine } from '@babylonjs/core/Engines/engine';
+export { Scene } from '@babylonjs/core/scene';
+export { FreeCamera } from '@babylonjs/core/Cameras/freeCamera';
+export { Vector3, Vector4, Matrix, Quaternion } from '@babylonjs/core/Maths/math.vector';
+export { Color3, Color4 } from '@babylonjs/core/Maths/math.color';
+export { Scalar } from '@babylonjs/core/Maths/math.scalar';
+export { HemisphericLight } from '@babylonjs/core/Lights/hemisphericLight';
+export { DirectionalLight } from '@babylonjs/core/Lights/directionalLight';
+export { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder';
+export { Mesh } from '@babylonjs/core/Meshes/mesh';
+export { VertexData } from '@babylonjs/core/Meshes/mesh.vertexData';
+export { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial';
+export { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTexture';
+export { Texture } from '@babylonjs/core/Materials/Textures/texture';
+export { TrailMesh } from '@babylonjs/core/Meshes/trailMesh';
+export { ParticleSystem } from '@babylonjs/core/Particles/particleSystem';
+import '@babylonjs/core/Meshes/thinInstanceMesh';
+import '@babylonjs/core/Particles/particleSystemComponent';
+import '@babylonjs/core/Materials/standardMaterial';
+export { ShaderMaterial } from '@babylonjs/core/Materials/shaderMaterial';
+export { Effect } from '@babylonjs/core/Materials/effect';
+export { RawTexture } from '@babylonjs/core/Materials/Textures/rawTexture';
+export { TransformNode } from '@babylonjs/core/Meshes/transformNode';
+export { DefaultRenderingPipeline } from '@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/defaultRenderingPipeline';
+import '@babylonjs/core/Materials/material.detailMapConfiguration';
+import '@babylonjs/core/Rendering/depthRendererSceneComponent';
+export { SubMesh } from '@babylonjs/core/Meshes/subMesh';
