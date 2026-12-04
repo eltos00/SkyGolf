@@ -74,8 +74,9 @@ async function serverShoot(uid: string, shotId: string, input: ShotInput, turnId
   const m = (await q('select * from sg_matches where id = $1', [matchId]))[0];
   const rsv = await rpc('sg_shot_reserve', [shotId, matchId, turnId ?? m.turn_id, uid, version ?? m.version, input]);
   if (rsv.error || rsv.state === 'committed') return rsv;
-  const o = resolveShot(new Hole(bihai.holes[0]), rsv.char_id, rsv.start_pos, rsv.input, rsv.wind);
-  const outcome = { grade: o.grade, end: o.end, final: o.final, penalty: o.penalty, strokesAdded: o.strokesAdded, holed: o.holed, name: o.holed ? scoreName(rsv.strokes + o.strokesAdded, rsv.par, true) : null, res: { duration: o.res.duration } };
+  const o = resolveShot(new Hole(bihai.holes[0]), rsv.char_id, rsv.start_pos, rsv.input, rsv.wind, { strokes: rsv.strokes, par: rsv.par, stats: rsv.stats, holeGp: rsv.gp });
+  const outcome = { grade: o.grade, end: o.end, final: o.final, penalty: o.penalty, strokesAdded: o.strokesAdded, holed: o.holed, name: o.holed ? scoreName(rsv.strokes + o.strokesAdded, rsv.par, true) : null, res: { duration: o.res.duration },
+    skill: o.skill, spinShot: o.spinShot, bonus: o.bonus, gpAdded: o.gpAdded, stats: o.stats };
   return await rpc('sg_shot_commit', [shotId, outcome]);
 }
 /** 簡單的自動球手：朝球洞、依距離選桿與力量 */
@@ -102,6 +103,10 @@ const strokesBefore = (await q('select strokes from sg_match_players where match
 const dup = await serverShoot(A, s1, autoInput(tee));
 const strokesAfter = (await q('select strokes from sg_match_players where match_id = $1 and user_id = $2', [matchId, A]))[0].strokes;
 ok(dup.state === 'committed' && strokesAfter === strokesBefore, `相同 shotId 重送回傳原結果，桿數不變（${strokesBefore}）`);
+const gpA1 = (await q('select gp from sg_match_players where match_id = $1 and user_id = $2', [matchId, A]))[0].gp;
+ok(gpA1 === (r1.result.gpAdded ?? 0), `技巧獎金與擊球結果一致（${gpA1} GP），重送不重複入帳`);
+const fakeGp = await rpc('sg_shot_commit', [s1, { ...r1.result, gpAdded: 99999 }]);
+ok(fakeGp.state === 'committed' && (await q('select gp from sg_match_players where match_id = $1 and user_id = $2', [matchId, A]))[0].gp === gpA1, '對已提交的 shotId 再送竄改的獎金 → 不入帳');
 ok((await serverShoot(A, id(), autoInput(tee), m0.turn_id, m0.version)).error === 'NOT_YOUR_TURN', '用過期的回合再送 → 拒絕');
 // 預留後中斷（模擬計算途中斷線）：同 shotId 重送可恢復，不重複計桿
 m0 = (await q('select * from sg_matches where id = $1', [matchId]))[0];
@@ -132,6 +137,10 @@ const fin = (await q('select * from sg_matches where id = $1', [matchId]))[0];
 const res = (await q('select * from sg_match_results where match_id = $1', [matchId]))[0];
 const pls = await q('select nickname, strokes, holed, result from sg_match_players where match_id = $1 order by seat', [matchId]);
 ok(fin.status === 'finished' && !!res, `比賽結束：${pls.map((p: any) => `${p.nickname} ${p.strokes}桿 ${p.result}`).join('、')}，結果 ${res?.outcome}`);
+const gpRows = await q('select user_id, gp from sg_match_players where match_id = $1', [matchId]);
+const shotGp = await q(`select user_id, sum(coalesce((result->>'gpAdded')::int, 0))::int as g from sg_shots where match_id = $1 and status = 'committed' group by user_id`, [matchId]);
+ok(gpRows.every((r: any) => r.gp === (shotGp.find((x: any) => x.user_id === r.user_id)?.g ?? 0)), `比賽 GP＝各桿正式獎金總和（${gpRows.map((r: any) => r.gp).join(' / ')}）`);
+ok(Array.isArray(res.summary.players) && res.summary.players.every((p: any) => Number.isFinite(p.gp)) && !!res.summary.decided, `結算摘要含 GP 與勝負判定原因（${res.summary.decided}）`);
 const evs = await q('select type, version from sg_match_events where room_id = $1 order by id', [roomId]);
 const shotVers = evs.filter((e: any) => e.type === 'shot').map((e: any) => e.version);
 ok(shotVers.every((v: number, i: number) => i === 0 || v === shotVers[i - 1] + 1), `擊球事件版本連續（${shotVers.join(',')}）`);
@@ -147,9 +156,58 @@ await rpc('sg_room_leave', [B, roomId]);
 const r2 = (await q('select * from sg_match_results where match_id = $1', [st2.match_id]))[0];
 ok(r2?.winner === A && r2.summary.reason === 'forfeit', 'B 離開 → A 勝（forfeit）');
 
+console.log('同桿數時以技巧獎金決定勝負');
+async function tieCase(gpA: number, gpB: number, sA = 4, sB = 4) {
+  const rc = await rpc('sg_room_create', [A, '玩家A', 'haneu', false]);
+  await rpc('sg_room_join', [B, rc.room.code, '玩家B', 'sena']);
+  await rpc('sg_room_ready', [B, rc.room.id, true, 'sena']);
+  const mt = await rpc('sg_match_start', [A, rc.room.id, d.par, tee, { x: hole.cup.x, y: hole.cup.y, z: hole.cup.z }, wind]);
+  if (!mt.match_id) console.log('    match_start', JSON.stringify(mt));
+  await q(`update sg_match_players set strokes = case when user_id = $2 then $4::int else $5::int end, holed = true, done = true, result = 'PAR',
+    gp = case when user_id = $2 then $3::int else $6::int end where match_id = $1`, [mt.match_id, A, gpA, sA, sB, gpB]);
+  await rpc('sg_finish_match', [mt.match_id, 'complete']);
+  return (await q('select * from sg_match_results where match_id = $1', [mt.match_id]))[0];
+}
+const t1 = await tieCase(100, 5000, 31, 32);
+ok(t1.winner === A && t1.summary.decided === 'strokes', '31 桿 100 GP 勝過 32 桿 5000 GP（獎金不抵銷桿數）');
+const t2 = await tieCase(2850, 1920);
+ok(t2.winner === A && t2.summary.decided === 'gp', '同為 4 桿：2850 GP 勝過 1920 GP');
+const t3 = await tieCase(800, 800);
+ok(t3.winner === null && t3.outcome === 'draw' && t3.summary.decided === 'draw', '桿數與 GP 完全相同才判定平手');
+
 console.log('頻率限制');
 let allowed = 0; for (let i = 0; i < 12; i++) if (await rpc('sg_rate_hit', [C, 'room_join', 10, 60])) allowed++;
 ok(allowed === 10, `每分鐘加入嘗試上限 10 次（實際允許 ${allowed}）`);
+
+
+console.log('雲端存檔：樂觀鎖、交易 ID、合理性檢查、RLS');
+const sv = (o: any) => ({ v: 1, name: 'A', level: 3, exp: 10, coins: 1500, items: { acc: 2 }, settings: { sfx: 1 }, ...o });
+const p1 = await rpc('sg_save_push', [A, 0, sv({}), id(), 'devA']);
+ok(p1.state === 'ok' && p1.rev === 1 && !p1.data.settings, `首次推送 rev=1，裝置設定不上傳（${p1.state}）`);
+const tx2 = id();
+const p2 = await rpc('sg_save_push', [A, 1, sv({ coins: 2000 }), tx2, 'devA']);
+const p2b = await rpc('sg_save_push', [A, 1, sv({ coins: 2000 }), tx2, 'devA']);
+ok(p2.rev === 2 && p2b.duplicate === true && p2b.rev === 2, '同一交易 ID 重送只寫入一次');
+const old = await rpc('sg_save_push', [A, 1, sv({ coins: 1 }), id(), 'oldPhone']);
+ok(old.state === 'conflict' && old.rev === 2 && old.data.coins === 2000, '舊裝置以舊版本推送 → conflict，伺服器資料不被覆蓋');
+const hack = await rpc('sg_save_push', [A, 2, sv({ coins: 9999999 }), id(), 'devA']);
+ok(hack.state === 'rejected' && hack.data.coins === 2000, `單次金幣暴增被拒絕（${hack.reason}）`);
+const neg = await rpc('sg_save_push', [A, 2, sv({ coins: -5 }), id(), 'devA']);
+ok(neg.state === 'rejected', '負數金幣被拒絕');
+ok(((await asUser(B, 'select * from sg_saves where user_id = $1', [A])) as any[]).length === 0, 'RLS：其他玩家讀不到別人的存檔');
+ok(((await asUser(A, 'select * from sg_saves where user_id = $1', [A])) as any[]).length === 1, 'RLS：自己可讀自己的存檔');
+const w = await asUser(A, `update sg_saves set data = jsonb_set(data,'{coins}','99999999') where user_id = $1 returning *`, [A]);
+ok(Array.isArray(w) ? w.length === 0 : true, 'RLS：玩家無法直接改雲端金幣');
+const c1 = await rpc('sg_claim_online_reward', [A, matchId]);
+const c2 = await rpc('sg_claim_online_reward', [A, matchId]);
+const cB = await rpc('sg_claim_online_reward', [B, matchId]);
+ok(c2.already === true && c2.granted === 0, `線上獎勵同一場只能領一次（第一次 ${c1.granted}）`);
+const gpOf = (u: string) => res.summary.players.find((p: any) => p.user_id === u)?.gp ?? 0;
+const expect = (u: string) => (res.winner === u ? 300 : res.outcome === 'draw' ? 60 : 0) + Math.min(300, Math.floor(gpOf(u) / 10));
+ok(c1.granted === expect(A) && cB.granted === expect(B), `獎勵依伺服器判定的勝負＋GP 轉換發放（A ${c1.granted}、B ${cB.granted}）`);
+const cF = await rpc('sg_claim_online_reward', [B, st2.match_id]);
+ok(cF.granted === 0, '比賽中途離開（棄權）不發放任何獎勵');
+ok((await rpc('sg_claim_online_reward', [C, matchId])).error === 'NOT_MEMBER', '非參賽者不能領獎');
 
 console.log(`\n結果：${pass} 通過、${fail} 失敗`);
 process.exit(fail ? 1 : 0);

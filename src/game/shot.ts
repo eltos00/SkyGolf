@@ -1,7 +1,8 @@
 // 三段式擊球判定（時間驅動，與 FPS 無關）與擊球參數計算
-import { ClubDef, CharDef, SkillDef } from '../data/gameData';
-import { Mat, MAT_PROPS } from './course';
-import { LaunchSpec, SimFx, launchVectors, speedForDistance, V3 } from './physics';
+import { ClubDef, CharDef, SkillDef, Arrow } from '../data/gameData';
+import { Mat } from './course';
+import { LaunchSpec, SimFx, launchVectors, speedForDistance, V3, TerrainLike } from './physics';
+import { SPIN, SPIN_SHOTS, SPIN_RULE, SKILL_SPOT, TERRAIN, TERRAIN_RULE, type SpinShotDef, type TerrainDef } from '../data/balance';
 
 export type Grade = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS' | 'BAD';
 
@@ -52,13 +53,104 @@ export class ShotMeter {
   }
 }
 
+// ---------- 擊球點（連續二維座標） ----------
+export interface SpinPoint { x: number; y: number }
+export const SPIN_CENTER: SpinPoint = { x: 0, y: 0 };
+/** 限制在單位圓內 */
+export function clampSpin(p: SpinPoint): SpinPoint {
+  const r = Math.hypot(p.x, p.y);
+  if (!Number.isFinite(r)) return { x: 0, y: 0 };
+  return r > 1 ? { x: p.x / r, y: p.y / r } : { x: p.x, y: p.y };
+}
+/** 旋轉強度 0~1（扣除中心死區） */
+export function spinStrength(p: SpinPoint): number {
+  const r = Math.min(1, Math.hypot(p.x, p.y));
+  return r <= SPIN.deadzone ? 0 : (r - SPIN.deadzone) / (1 - SPIN.deadzone);
+}
+export const spinAngle = (p: SpinPoint) => Math.atan2(p.y, p.x) * 180 / Math.PI;
+export const angDiff = (a: number, b: number) => { let d = ((a - b) % 360 + 540) % 360 - 180; return Math.abs(d); };
+const SECTORS = [90, 30, 0, -30, -90, -150, 180, 150];
+/** 擊球點所在的提示方向（八方向：上下左右＋四個斜向），強度為 0 時回傳 null */
+export function spinSector(p: SpinPoint): number | null {
+  if (spinStrength(p) <= 0) return null;
+  const a = spinAngle(p);
+  let best = SECTORS[0], bd = 999;
+  for (const s of SECTORS) { const d = angDiff(a, s); if (d < bd) { bd = d; best = s; } }
+  return best;
+}
+const SECTOR_NAME: Record<number, string> = { 90: '前旋', 30: '右前旋', 0: '右曲', [-30]: '右後旋', [-90]: '後旋', [-150]: '左後旋', 180: '左曲', 150: '左前旋' };
+export function spinLabel(p: SpinPoint): string { const s = spinSector(p); return s === null ? '普通擊球' : SECTOR_NAME[s]; }
+/** 旋轉球指令是否成立（指令、方向、強度） */
+export function matchSpinShot(cmd: readonly Arrow[] | undefined, p: SpinPoint): SpinShotDef | null {
+  if (!cmd || cmd.length < 2) return null;
+  const sec = spinSector(p);
+  if (sec === null || spinStrength(p) < SPIN_RULE.minStrength) return null;
+  return SPIN_SHOTS.find(d => d.dir === sec && d.cmd.length === cmd.length && d.cmd.every((c, i) => c === cmd[i])) || null;
+}
+/** 依擊球點找出對應的旋轉球（輕鬆模式自動輸入指令用） */
+export function spinShotFor(p: SpinPoint): SpinShotDef | null {
+  const sec = spinSector(p);
+  if (sec === null || spinStrength(p) < SPIN_RULE.minStrength) return null;
+  return SPIN_SHOTS.find(d => d.dir === sec) || null;
+}
+/** 高階球技的擊球點條件 */
+export function skillSpotOk(id: string, p: SpinPoint): boolean {
+  const req = SKILL_SPOT[id];
+  if (!req) return true;
+  return spinStrength(p) >= req.min && angDiff(spinAngle(p), req.dir) <= req.tol;
+}
+
+// ---------- 地形（球位）：可重現，不使用隨機 ----------
+export interface LieInfo {
+  mat: Mat; def: TerrainDef; embed: number; severity: number;
+  powerF: number; accF: number; spinF: number;
+  slopeUp: number; slopeSide: number; launchAdj: number; headAdj: number;
+}
+/** 球位埋入程度：以球位座標（5 公分格）做整數雜湊，相同位置永遠得到相同結果 */
+export function embedHash(x: number, z: number): number {
+  let h = Math.imul(Math.round(x * 20) | 0, 0x27d4eb2d) ^ Math.imul(Math.round(z * 20) | 0, 0x165667b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b); h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+export function lieInfo(T: TerrainLike, pos: V3, heading: number, club: ClubDef): LieInfo {
+  const mat = T.material(pos[0], pos[2]);
+  const def = TERRAIN[Mat[mat]] || TERRAIN.FAIRWAY;
+  const embed = def.embed[0] + (def.embed[1] - def.embed[0]) * embedHash(pos[0], pos[2]);
+  const n = T.normal(pos[0], pos[2]);
+  const ny = Math.max(0.2, n[1]);
+  const d = [Math.sin(heading), Math.cos(heading)], r = [Math.cos(heading), -Math.sin(heading)];
+  const slopeUp = -(n[0] * d[0] + n[2] * d[1]) / ny;      // 前方上坡為正
+  const slopeSide = (n[0] * r[0] + n[2] * r[1]) / ny;     // 地面向右下降為正（球往右偏）
+  const putt = club.type === 'putter';
+  const tbl = TERRAIN_RULE.club[Mat[mat]];
+  const clubPen = tbl ? (tbl[club.id] ?? tbl[club.type] ?? 0) : 0;
+  const sev = putt ? 0 : Math.max(0, Math.min(1, embed * TERRAIN_RULE.embedW + clubPen + Math.abs(slopeUp) * TERRAIN_RULE.slopeW * 0.5 + Math.abs(slopeSide) * TERRAIN_RULE.slopeW));
+  const powerF = putt ? 1 : def.power[1] - (def.power[1] - def.power[0]) * sev;
+  return {
+    mat, def, embed, severity: sev, powerF,
+    accF: putt ? 1 : def.acc * (1 - TERRAIN_RULE.accSeverity * sev),
+    spinF: putt ? 0 : def.spin * (1 - TERRAIN_RULE.spinSeverity * sev),
+    slopeUp, slopeSide,
+    launchAdj: putt ? 0 : Math.atan(slopeUp) * 180 / Math.PI * TERRAIN_RULE.slopeLaunch,
+    headAdj: putt ? 0 : Math.atan(slopeSide) / (Math.PI / 4) * TERRAIN_RULE.sideSlopeDeg * Math.PI / 180,   // tan＝1（45° 側坡）→ 偏 sideSlopeDeg 度
+  };
+}
+/** 沒有地形資料時（平地、無埋入）的球位 */
+export function flatLie(mat: Mat): LieInfo {
+  const def = TERRAIN[Mat[mat]] || TERRAIN.FAIRWAY;
+  return { mat, def, embed: 0, severity: 0, powerF: def.power[1], accF: def.acc, spinF: def.spin, slopeUp: 0, slopeSide: 0, launchAdj: 0, headAdj: 0 };
+}
+
 export interface Zones { perfect: number; great: number; good: number; miss: number }
-export function zonesFor(club: ClubDef, ch: CharDef, lie: Mat, over: boolean, accItem: boolean): Zones {
+export function zonesFor(club: ClubDef, ch: CharDef, lie: Mat | LieInfo, over: boolean, accItem: boolean, spinR = 0): Zones {
   const st = ch.stats;
-  let p = BAR.perfectHalf * club.accMul * (0.85 + st.accuracy * 0.02) * MAT_PROPS[lie].accLie;
+  const li = typeof lie === 'number' ? flatLie(lie) : lie;
+  const sr = club.type === 'putter' ? 0 : Math.max(0, Math.min(1, spinR));
+  let p = BAR.perfectHalf * club.accMul * (0.85 + st.accuracy * 0.02) * li.accF;
   if (over) p *= 0.65;
   if (accItem) p *= 1.6;
-  const great = p + 1.6 + st.control * 0.22;
+  p *= 1 - SPIN.perfectShrink * sr;
+  const great = Math.max(p + 0.4, (p + 1.6 + st.control * 0.22) * (1 - SPIN.greatShrink * sr));
   return { perfect: p, great, good: great + 2.6, miss: great + 5.5 };
 }
 export function gradeOf(off: number, z: Zones): Grade {
@@ -69,25 +161,34 @@ export function gradeOf(off: number, z: Zones): Grade {
   if (a <= z.miss) return 'MISS';
   return 'BAD';
 }
+const GRADE_RANK: Record<Grade, number> = { PERFECT: 4, GREAT: 3, GOOD: 2, MISS: 1, BAD: 0 };
+export const gradeAtLeast = (g: Grade, need: Grade) => GRADE_RANK[g] >= GRADE_RANK[need];
 
 export interface ShotParams {
   pos: V3; heading: number; club: ClubDef; ch: CharDef; lie: Mat;
   power: number; accOffset: number; zones: Zones; skill: SkillDef | null;
   windFeather: boolean;
+  li?: LieInfo;               // 球位（地形、埋入、坡度）；未提供時以平地計算
+  spin?: SpinPoint;           // 擊球點
+  spinCmd?: readonly Arrow[]; // 旋轉球方向指令（沒有選擇高階球技時）
+  easy?: boolean;             // 輕鬆模式（降低旋轉球精準度要求）
 }
-export interface ShotPlan { vel: V3; spin: V3; fx: SimFx; grade: Grade; distTarget: number; }
+export interface ShotPlan {
+  vel: V3; spin: V3; fx: SimFx; grade: Grade; distTarget: number;
+  skill: SkillDef | null;       // 實際成立的高階球技
+  spinShot: SpinShotDef | null; // 實際成立的旋轉球
+  spinR: number;                // 旋轉強度 0~1
+}
 
 export function planShot(sp: ShotParams): ShotPlan {
-  const { club, ch, lie } = sp;
+  const { club, ch } = sp;
   const putt = club.type === 'putter';
+  const li = sp.li || flatLie(sp.lie);
   const grade = gradeOf(sp.accOffset, sp.zones);
-  const mp = MAT_PROPS[lie];
-  let lieF = putt ? 1 : mp.lie;
-  if (lie === Mat.BUNKER && club.id === 'SW') lieF = 0.9;
   const over = sp.power > BAR.overStart;
   const powerMul = putt ? 1 : 1 + (ch.stats.power - 5) * 0.018;
-  let dist = club.maxDist * powerMul * (sp.power / 100) * lieF * (over ? 1.04 : 1);
-  const spec: LaunchSpec = { launchDeg: club.launch, backspinRpm: club.spin * (0.85 + ch.stats.spin * 0.03) * (putt ? 0 : mp.spinKeep) };
+  let dist = club.maxDist * powerMul * (sp.power / 100) * li.powerF * (over ? 1.04 : 1);
+  const spec: LaunchSpec = { launchDeg: club.launch, backspinRpm: club.spin * (0.85 + ch.stats.spin * 0.03) * (putt ? 0 : li.spinF) };
   const fx: SimFx = { windScale: sp.windFeather ? 0 : 1 };
   let speedMul = 1;
   let headingErr = 0;
@@ -98,8 +199,11 @@ export function planShot(sp: ShotParams): ShotPlan {
   if (grade === 'BAD') { dist *= 0.55; headingErr += sgn * 7 * Math.PI / 180; side *= 1.5; }
   if (grade === 'MISS') dist *= 0.9;
 
-  const sk = grade === 'PERFECT' ? sp.skill : null;
-  if (sk && !putt) {
+  const pt = putt ? SPIN_CENTER : clampSpin(sp.spin || SPIN_CENTER);
+  const spinR = putt ? 0 : spinStrength(pt);
+  let sk = grade === 'PERFECT' && !putt ? sp.skill : null;
+  if (sk && !skillSpotOk(sk.id, pt)) sk = null;
+  if (sk) {
     switch (sk.id) {
       case 'comet': spec.launchDeg += 14; fx.dive = true; speedMul = 1.1; break;
       case 'thunder': spec.launchDeg = Math.max(4, spec.launchDeg - 5); fx.windScale = (fx.windScale ?? 1) * 0.3; speedMul = 1.06; spec.backspinRpm *= 0.55; break;
@@ -114,10 +218,38 @@ export function planShot(sp: ShotParams): ShotPlan {
       case 'wing': speedMul = 1.22; break;
     }
   }
+  // 旋轉球：沒有成立高階球技時才判定（指令、方向、強度、精準度、球桿、球位）
+  let spinShot: SpinShotDef | null = null;
+  if (!putt && !sp.skill && sp.spinCmd && SPIN_RULE.lies.includes(Mat[li.mat]) && gradeAtLeast(grade, sp.easy ? SPIN_RULE.easyGrade : SPIN_RULE.grade)) {
+    spinShot = matchSpinShot(sp.spinCmd, pt);
+  }
   spec.sideSpin = side * (0.8 + ch.stats.curve * 0.04);
+  // 初速以「未加擊球點」的球路校正（擊球點只改變旋轉與仰角，因此前旋滾得更遠、後旋停得更快）
   const key = `${club.id}|${spec.launchDeg.toFixed(1)}|${Math.round(spec.backspinRpm)}|${spec.topspin ? 1 : 0}|${putt}`;
   const baseSpec = { ...spec, sideSpin: 0 };
   const speed = speedForDistance(key, baseSpec, dist, putt) * speedMul;
-  const { vel, spin } = launchVectors(speed, sp.heading + headingErr, spec);
-  return { vel, spin, fx, grade, distTarget: dist };
+  const ls: LaunchSpec = { ...spec, launchDeg: spec.launchDeg + li.launchAdj };
+  if (spinR > 0) {
+    const a = Math.atan2(pt.y, pt.x);
+    const eff = spinR * li.spinF * (spinShot ? SPIN.shotBoost : 1);
+    const sx = Math.cos(a) * eff, sy = Math.sin(a) * eff;
+    const curveK = SPIN.statBase + ch.stats.curve * SPIN.statK, spinK = SPIN.statBase + ch.stats.spin * SPIN.statK;
+    ls.sideSpin = (ls.sideSpin || 0) + sx * SPIN.sideRadMax * curveK;
+    if (sy < 0) {
+      if (ls.topspin) ls.backspinRpm *= Math.max(0, 1 + sy * spinK);
+      else ls.backspinRpm *= 1 + SPIN.backAdd * -sy * spinK;
+      ls.launchDeg += SPIN.launchBack * -sy;
+    } else if (sy > 0) {
+      if (ls.topspin) ls.backspinRpm *= 1 + 0.4 * sy * spinK;
+      else {
+        const b = ls.backspinRpm * (1 - SPIN.topCut * Math.min(1, club.spin / SPIN.topRefRpm) * sy * spinK);   // 低旋轉的木桿削減較少，避免失去升力
+        if (b >= 0) ls.backspinRpm = b;
+        else { ls.topspin = true; ls.backspinRpm = Math.min(-b, SPIN.topRpmMax * Math.min(1, sy * spinK)); }
+      }
+      ls.launchDeg += SPIN.launchTop * sy * Math.min(1, club.spin / SPIN.topRefRpm);
+    }
+    ls.launchDeg = Math.max(2, ls.launchDeg);
+  }
+  const { vel, spin } = launchVectors(speed, sp.heading + headingErr + li.headAdj, ls);
+  return { vel, spin, fx, grade, distTarget: dist, skill: sk, spinShot, spinR };
 }

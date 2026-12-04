@@ -1,6 +1,14 @@
 // 比賽 HUD：依實戰參考美術版面配置；圖示按鈕直接取自參考美術裁切
 import { ARROW_GLYPH, Arrow } from '../data/gameData';
 
+/** 技巧獎金浮動文字 */
+export interface BonusPop { en: string; zh: string; gp: number; key?: string }
+/** 擊球點面板座標（spin_panel.webp：原圖 1312×1199，球心 614,566、半徑 280） */
+const SP = { cx: 614 / 1312, cy: 566 / 1199, rx: 280 / 1312, ry: 280 / 1199 };
+const DIR_IDX: Record<Arrow, number> = { U: 0, D: 1, L: 2, R: 3 };
+/** 第六批美術路徑（以 JS 指定，相對於頁面解析） */
+export const ART6 = { panel: 'url(art/ui/spin/spin_panel.webp)', dot: 'url(art/ui/spin/spin_dot.webp)', dirs: 'url(art/ui/spin/dir_buttons.webp)', shatter: 'url(art/fx/bonus/shatter_atlas.webp)' };
+
 type Anchor = 'tl' | 'tr' | 'bl' | 'br' | 'tc' | 'bc';
 const DW = 1672, DH = 941;
 export function place(el: HTMLElement, a: Anchor, x: number, y: number, w?: number, h?: number) {
@@ -34,6 +42,8 @@ export class Hud {
   cmdBox: HTMLElement; dpad: HTMLElement;
   center: HTMLElement; marker: HTMLElement; markerTxt: HTMLElement; pin: HTMLElement;
   lie: HTMLElement; toastEl: HTMLElement; easyBtn: HTMLElement; logo: HTMLElement;
+  shotDot!: HTMLElement; spinPanel!: HTMLElement; spDot!: HTMLElement; spStr!: HTMLElement; spFill!: HTMLElement; spHint!: HTMLElement;
+  popBox!: HTMLElement; pending: HTMLElement | null = null;
 
   constructor(parent: HTMLElement) {
     const r = this.root = div('hud', parent);
@@ -80,9 +90,21 @@ export class Hud {
     this.skip = imgBtn('art/ui/btn_skip.webp', r, 'imgbtn round'); place(this.skip, 'br', 1578, 818, 96, 96);
     this.lie = div('pill lie', r); place(this.lie, 'tl', 330, 100, 200, 40);
     this.easyBtn = div('easybtn', r, '<i></i><span>輕鬆模式</span>'); place(this.easyBtn, 'tl', 330, 148, 170, 44);
-    this.cmdBox = div('cmdbox', r); place(this.cmdBox, 'tc', 586, 150, 500, 90);
+    // 指令框放在右側（避開畫面中央的落點標記、上方的獎金演出與力量條）
+    this.cmdBox = div('cmdbox', r); place(this.cmdBox, 'tr', 1010, 285, 440, 190);
     this.dpad = div('dpad', r); place(this.dpad, 'bl', 250, 470, 250, 250);
-    (['U', 'L', 'R', 'D'] as Arrow[]).forEach(a => { const b = div('dk dk' + a, this.dpad, ARROW_GLYPH[a]); b.dataset.k = a; });
+    // 方向指令按鈕（第六批 E02 美術：普通／啟動兩種狀態，以圖集定位）
+    (['U', 'L', 'R', 'D'] as Arrow[]).forEach(a => { const b = div('dk dk' + a, this.dpad); b.dataset.k = a; b.style.setProperty('--ix', String(DIR_IDX[a])); b.style.backgroundImage = ART6.dirs; b.setAttribute('aria-label', ARROW_GLYPH[a]); });
+    // SHOT 按鈕上的擊球點準心（短按＝擊球，長按＝展開擊球點面板）
+    this.shotDot = div('shot-dot', this.shot); this.shotDot.style.backgroundImage = ART6.dot;
+    // 擊球點調整面板（E01）：底圖與準心分離，準心位置由程式控制
+    const sp = this.spinPanel = div('spin-panel', r);
+    sp.innerHTML = `<div class="sp-ball"></div><div class="sp-dot"></div><div class="sp-str">0%</div><div class="sp-track"><i class="sp-fill"></i><i class="sp-knob"></i></div>
+      <div class="sp-hint"></div><b class="sp-hit sp-close" data-a="close" aria-label="關閉"></b><b class="sp-hit sp-center" data-a="center" aria-label="置中"></b><b class="sp-hit sp-ok" data-a="ok" aria-label="確定"></b>`;
+    sp.style.backgroundImage = ART6.panel;
+    this.spDot = sp.querySelector('.sp-dot')!; this.spDot.style.backgroundImage = ART6.dot; this.spStr = sp.querySelector('.sp-str')!; this.spFill = sp.querySelector('.sp-fill')!; this.spHint = sp.querySelector('.sp-hint')!;
+    sp.style.setProperty('--cx', SP.cx * 100 + '%'); sp.style.setProperty('--cy', SP.cy * 100 + '%');
+    this.popBox = div('gp-pops', r); place(this.popBox, 'tc', 576, 156, 520);
     this.center = div('centertext', r);
     this.marker = div('marker', r, '<b></b><i></i>'); this.markerTxt = this.marker.querySelector('b')!;
     this.pin = div('pinmark', r, '<span class="pf"></span><span class="pp"></span>');
@@ -127,6 +149,10 @@ export class Hud {
     put(this.view, 'r', m + shot + gap, m + (shot - view) / 2, view);
     put(this.skip, 'r', m + (shot - skip) / 2, m + shot + gap * 1.5, skip);
     const rightEdge = m + shot + gap + view;
+    // 擊球點面板：SHOT 左側，高度不超過畫面 78%
+    const ph = Math.min(H * 0.78, 560, (W - shot - m * 2 - gap) * 936 / 1024), pw = ph * 1024 / 936;
+    const ps = this.spinPanel.style; ps.width = pw + 'px'; ps.height = ph + 'px';
+    ps.right = `calc(${Rt} + ${m + shot * 0.55}px)`; ps.bottom = `calc(${B} + ${Math.max(8, m - 4)}px)`;
     // 力量條：置中，但不得碰到左右按鍵
     const want = 925 * u, lo = leftEdge + gap * 2, hi = W - rightEdge - gap * 2;
     let bw = Math.min(want, Math.max(160, hi - lo));
@@ -142,9 +168,9 @@ export class Hud {
     if (v + t === this.lastWind) return;
     this.lastWind = v + t; this.windVal.textContent = v; this.windArrow.style.transform = t;
   }
-  setBoard(rows: { name: string; avatar: string; score: string; me?: boolean; cur?: boolean; cpu?: boolean }[]) {
+  setBoard(rows: { name: string; avatar: string; score: string; me?: boolean; cur?: boolean; cpu?: boolean; gp?: number }[]) {
     const multi = rows.length > 1;
-    const html = rows.map((r, i) => `<div class="row ${r.me ? 'me' : ''} ${r.cpu ? 'cpu' : ''} ${multi ? (r.cur ? 'cur' : 'idle') : ''}"><span class="rk">${i + 1}</span><span class="av"><img src="${r.avatar}"></span><span class="nm">${r.name}</span><b>${r.score}</b>${multi && r.cur ? '<i class="turn-tag">出手</i>' : ''}</div>`).join('');
+    const html = rows.map((r, i) => `<div class="row ${r.me ? 'me' : ''} ${r.cpu ? 'cpu' : ''} ${multi ? (r.cur ? 'cur' : 'idle') : ''}"><span class="rk">${i + 1}</span><span class="av"><img src="${r.avatar}"></span><span class="nm">${r.name}</span><b>${r.score}</b>${multi && r.cur ? '<i class="turn-tag">出手</i>' : ''}<em class="gp" data-i="${i}"><i>GP</i>${(r.gp || 0).toLocaleString()}</em></div>`).join('');
     if (html !== this.lastBoard) { this.lastBoard = html; this.board.innerHTML = html; }
   }
   private lastBoard = '';
@@ -172,6 +198,85 @@ export class Hud {
     this.clubIcon.style.backgroundPosition = `${i / 13 * 100}% 0`; // clubs.png：14 格橫排
   }
   setEasy(on: boolean) { this.easyBtn.classList.toggle('on', on); }
+  // ---------- 擊球點 ----------
+  setShotSpin(x: number, y: number, strength: number) {
+    this.shotDot.style.left = `${50 + x * 26}%`; this.shotDot.style.top = `${50 - y * 26}%`;
+    this.shotDot.classList.toggle('on', strength > 0);
+  }
+  /** 更新面板準心、強度與提示（只改 transform／文字，不重排版面） */
+  setSpinPanel(x: number, y: number, strength: number, label: string, hint: string) {
+    const st = this.spDot.style;
+    st.left = `calc(var(--cx) + ${x * SP.rx * 100}%)`; st.top = `calc(var(--cy) - ${y * SP.ry * 100}%)`;
+    const pct = Math.round(strength * 100);
+    this.spStr.textContent = pct + '%';
+    this.spinPanel.style.setProperty('--str', String(strength));
+    this.spHint.innerHTML = `<b>${label}</b>${hint ? `<span>${hint}</span>` : ''}`;
+  }
+  openSpinPanel(sticky: boolean) { this.spinPanel.classList.add('on'); this.spinPanel.classList.toggle('sticky', sticky); }
+  closeSpinPanel() { this.spinPanel.classList.remove('on', 'sticky'); }
+  get spinPanelOpen() { return this.spinPanel.classList.contains('on'); }
+  /** 由畫面座標換算擊球點（面板固定模式：直接點選球面） */
+  spinFromPoint(cx: number, cy: number): { x: number; y: number } {
+    const r = this.spinPanel.getBoundingClientRect();
+    const px = r.left + r.width * SP.cx, py = r.top + r.height * SP.cy;
+    return { x: (cx - px) / (r.width * SP.rx), y: -(cy - py) / (r.height * SP.ry) };
+  }
+  /** 拖曳時：每像素對應的擊球點位移 */
+  spinScale(): number { const r = this.spinPanel.getBoundingClientRect(); return 1 / Math.max(40, r.width * SP.rx); }
+
+  // ---------- 技巧獎金 ----------
+  private gpTarget(row: number): HTMLElement | null { return this.board.querySelector(`.gp[data-i="${row}"]`); }
+  /** 一般技巧事件：小型浮動文字（力量條、SHOT、球路以外的上方區域），結束後數字飛入 GP 欄 */
+  bonusPops(list: BonusPop[], row: number, name = '') {
+    list.forEach((b, i) => {
+      const d = div('gp-pop', this.popBox, `<b>${b.en}</b><em>+${b.gp} GP</em><small>${name ? name + '・' : ''}${b.zh}</small>`);
+      d.style.animationDelay = `${i * 0.28}s`;
+      setTimeout(() => { this.flyGp(d.querySelector('em') as HTMLElement, row, b.gp); }, 1250 + i * 280);
+      setTimeout(() => d.remove(), 1900 + i * 280);
+    });
+  }
+  /** 數字飛入 GP 欄（CSS transform，完成後移除） */
+  flyGp(from: HTMLElement | null, row: number, gp: number) {
+    const tgt = this.gpTarget(row); if (!tgt || !from) return;
+    const a = from.getBoundingClientRect(), b = tgt.getBoundingClientRect();
+    const f = div('gp-fly', this.root, `+${gp}`);
+    f.style.left = a.left + 'px'; f.style.top = a.top + 'px';
+    requestAnimationFrame(() => { f.style.transform = `translate(${b.left - a.left}px, ${b.top - a.top}px) scale(.6)`; f.style.opacity = '0.2'; });
+    setTimeout(() => { f.remove(); tgt.classList.remove('bump'); void tgt.offsetWidth; tgt.classList.add('bump'); }, 620);
+  }
+  /** PERFECT SHOT 演出（E03）：獎金數字由程式疊加 */
+  perfectArt(gp: number, ms: number) {
+    const d = div('ctext perfectshot', this.center, `<img src="art/fx/bonus/perfect_shot.webp" alt="PERFECT SHOT"><b>${gp > 0 ? `+${gp}<small>GP</small>` : ''}</b>`);
+    setTimeout(() => d.remove(), ms);
+  }
+  /** 待確認獎金（Pending Bonus）：上限在擊球時決定，數字只會往上加，不會重複累積 */
+  pendingShow(kind: 'putt' | 'chip') {
+    this.pendingClear();
+    const d = this.pending = div('pending-bonus ' + kind, this.root, `<i class="pb-art"></i><b class="pb-num">0</b><small>${kind === 'putt' ? 'LONG PUTT' : 'CHIP IN'} CHANCE</small>`);
+    place(d, 'tc', 686, 70, 300, 300);
+    (d.querySelector('.pb-art') as HTMLElement).style.backgroundImage = ART6.shatter;
+  }
+  pendingSet(v: number) { const n = this.pending?.querySelector('.pb-num'); if (n) n.textContent = Math.round(v).toLocaleString(); }
+  /** 成功：金色爆光＋專屬美術（HOLE IN ONE／LONG CHIP IN／LONG PUTT），數字飛入 GP 欄 */
+  pendingConfirm(gp: number, kind: 'hio' | 'chip' | 'putt', row: number, ms = 2600) {
+    const d = this.pending; this.pending = null;
+    if (d) d.remove();
+    const art = kind === 'hio' ? '<img class="hb-art" src="art/fx/bonus/hole_in_one.webp" alt="HOLE IN ONE">' : kind === 'chip' ? '<img class="hb-art" src="art/fx/bonus/long_chip_in.webp" alt="LONG CHIP IN">' : '<div class="hb-text">LONG PUTT!</div>';
+    const c = div('hole-bonus k-' + kind, this.root, `<div class="hb-rays"></div>${art}<b class="hb-num">+${gp.toLocaleString()}<small>GP</small></b><small class="hb-zh">${kind === 'putt' ? '長距離推桿進洞' : kind === 'chip' ? '遠距離直接進洞' : '一桿進洞'}</small>`);
+    setTimeout(() => this.flyGp(c.querySelector('.hb-num'), row, gp), ms - 700);
+    setTimeout(() => c.remove(), ms);
+  }
+  /** 失敗：E04 八格破裂圖集播放一次，只取消本次待確認獎金 */
+  pendingFail() {
+    const d = this.pending; this.pending = null;
+    if (!d) return;
+    d.classList.add('fail');
+    const art = d.querySelector('.pb-art') as HTMLElement;
+    let f = 0;
+    const step = () => { f++; if (f > 7) { d.remove(); return; } art.style.backgroundPosition = `${(f % 4) * 100 / 3}% ${Math.floor(f / 4) * 100}%`; setTimeout(step, 85); };
+    setTimeout(step, 85);
+  }
+  pendingClear() { this.pending?.remove(); this.pending = null; }
   clearCenter() { this.center.innerHTML = ''; this.toastEl.classList.remove('on'); }
   /** 進洞演出：放射光芒 + 緞帶字樣 + 桿數資訊，獨立圖層不與其他文字重疊 */
   showHoleOut(name: string, cls: string, strokes: number, diff: number, ms = 3200) {

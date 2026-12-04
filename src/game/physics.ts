@@ -1,6 +1,7 @@
 // 固定時間步進高爾夫球物理（240Hz）。飛行、落地、反彈、滾動為同一連續模擬。
 // 給定相同輸入必得相同結果（無亂數），可供伺服器權威驗證與客戶端重播。
 import { Hole, Mat, MAT_PROPS } from './course';
+import { SPIN_PHYS } from '../data/balance';
 
 export const R = 0.02135;
 const DT = 1 / 240;
@@ -101,7 +102,7 @@ export function simulate(inp: SimInput): SimResult {
         }
         v = add(v, mul(a, dt));
         p = add(p, mul(v, dt));
-        w = mul(w, Math.exp(-dt / 22));
+        w = mul(w, Math.exp(-dt / SPIN_PHYS.airDecay));
         if (p[1] > apexY) apexY = p[1];
         if (v[1] < 0 && !apexLogged) { apexLogged = true; events.push({ t, type: 'apex', p: [...p] }); }
         if (fx.dive && !diveDone && v[1] < 0) {
@@ -164,8 +165,14 @@ export function simulate(inp: SimInput): SimResult {
               const mag = Math.min(mp.grip * (1 + mp.e) * -vn, (2 / 7) * ul);
               dvt = mul(u, -mag / ul);
             }
-            const vt2 = add(vt, dvt);
+            let vt2 = add(vt, dvt);
             w = add(w, mul(cross(rc, dvt), 5 / (2 * R * R)));
+            // 側旋：落地時沿地面轉向（正值向右）
+            const wn = dot(w, n);
+            if (Math.abs(wn) > 1) {
+              const ang = Math.max(-SPIN_PHYS.sideBounceMax, Math.min(SPIN_PHYS.sideBounceMax, wn * SPIN_PHYS.sideBounce * mp.grip / 0.42));
+              vt2 = add(mul(vt2, Math.cos(ang)), mul(cross(n, vt2), Math.sin(ang)));
+            }
             const e = mp.e * (1 - Math.min(0.55, -vn / 45));
             let vn2 = -vn * e;
             if (-vn < 1.6) vn2 = 0;
@@ -191,14 +198,36 @@ export function simulate(inp: SimInput): SimResult {
         const fr = mp.roll * G * n[1];
         if (sp > 1e-3) a = add(a, mul(v, -fr / sp));
         const vNew = add(v, mul(a, dt));
+        const v0 = v;
         // 防止摩擦造成反向
         if (sp > 1e-3 && dot(vNew, v) < 0 && len(gt) * 5 / 7 < fr) v = [0, 0, 0]; else v = vNew;
         v = sub3(v, mul(n, dot(v, n)));
+        // 純滾動部分的速度變化同步到角速度（維持滾動條件，不額外產生打滑）
+        w = add(w, mul(cross(n, sub3(v, v0)), 1 / R));
+        // 旋轉與地面打滑：接觸點速度 u = v + w × (−R n)，以動摩擦消除打滑
+        // 後旋 → 減速並可能向後回滾；前旋 → 推動球向前滾。摩擦只會消耗能量，不會無限加速
+        {
+          const rc = mul(n, -R);
+          const u = add(v, cross(w, rc));
+          const ul = len(u);
+          if (ul > 0.01) {
+            const mag = Math.min(mp.grip * SPIN_PHYS.rollGrip * G * n[1] * dt, ul * 2 / 7);
+            const dv2 = mul(u, -mag / ul);
+            v = add(v, dv2); v = sub3(v, mul(n, dot(v, n)));
+            w = add(w, mul(cross(rc, dv2), 5 / (2 * R * R)));
+          }
+          // 側旋（沿地面法線的分量）：滾動中持續轉向並衰減
+          const wn = dot(w, n);
+          if (Math.abs(wn) > 0.5) {
+            const ang = wn * SPIN_PHYS.sideRoll * dt * Math.min(1, len(v));
+            v = add(mul(v, Math.cos(ang)), mul(cross(n, v), Math.sin(ang)));
+            w = sub3(w, mul(n, wn * (1 - Math.exp(-dt * SPIN_PHYS.sideDecay))));
+          }
+        }
         p = add(p, mul(v, dt));
         const g2 = T.height(p[0], p[2]);
         if (p[1] - R > g2 + 0.04 && len(v) > 4) { state = 'air'; }
         else p[1] = g2 + R;
-        w = mul(w, Math.exp(-dt * 3));
         // 球洞
         if (cup) {
           const dx = p[0] - cup.x, dz = p[2] - cup.z, hd = Math.hypot(dx, dz);
@@ -218,7 +247,7 @@ export function simulate(inp: SimInput): SimResult {
             }
           }
         }
-        if (len(v) < 0.03) {
+        if (len(v) < 0.03 && len(add(v, cross(w, mul(n, -R)))) < 0.08) {
           const hold = len(gt) * 5 / 7 <= fr * 1.05;
           if (hold) { v = [0, 0, 0]; events.push({ t, type: 'rest', p: [...p] }); finish('rest'); break outer; }
         }

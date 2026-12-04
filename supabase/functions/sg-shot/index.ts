@@ -1,6 +1,7 @@
 // sg-shot：擊球驗證與正式結果計算
 // 流程：預留（資料庫交易＋鎖，驗證回合／版本／shot_id）→ 計算（不持有鎖）→ 正式提交（交易＋鎖）
-// 相同 shot_id 重送：已提交 → 回傳原結果；仍在預留 → 以相同輸入重新計算並提交（確定性），桿數不會重複增加
+// 相同 shot_id 重送：已提交 → 回傳原結果；仍在預留 → 以相同輸入重新計算並提交（確定性），桿數與技巧獎金不會重複增加
+// V3.9：擊球點、方向指令、球技 ID 一併驗證；球技是否成立與獎金金額只由伺服器判定
 import { ApiError, rateLimit, rpc, serve } from '../_shared/http.ts';
 import { holeOf } from '../_shared/course.ts';
 import { resolveShot, scoreName, validateInput, type ShotInput } from '../_shared/game/rules.ts';
@@ -30,12 +31,15 @@ serve('sg-shot', async ({ body, sb, uid }) => {
   try {
     const hole = holeOf(rsv.course_id, rsv.hole_idx);
     const inp = rsv.input as ShotInput;                    // 以預留時記錄的輸入為準（重送不可改變輸入）
-    const o = resolveShot(hole, rsv.char_id, rsv.start_pos, inp, rsv.wind);
+    // 權威狀態：擊球前桿數、標準桿、比賽統計（GP、連續優異擊球、比賽內能量）皆取自資料庫，不採用客戶端數值
+    const o = resolveShot(hole, rsv.char_id, rsv.start_pos, inp, rsv.wind, { strokes: rsv.strokes, par: rsv.par, stats: rsv.stats, holeGp: rsv.gp });
     const strokes = rsv.strokes + o.strokesAdded;
     // 只回傳客戶端播放需要的資料：軌跡取樣點、事件、結束狀態（不傳整個 hole）
     outcome = {
       grade: o.grade, end: o.end, final: o.final, penalty: o.penalty, strokesAdded: o.strokesAdded, holed: o.holed,
       distance: Math.round(o.distance * 100) / 100, name: o.holed ? scoreName(strokes, rsv.par, true) : null,
+      skill: o.skill, spinShot: o.spinShot, spinR: Math.round(o.spinR * 1000) / 1000,
+      bonus: o.bonus, gpAdded: o.gpAdded, stats: o.stats,
       res: { samples: Array.from(o.res.samples, (v: number) => Math.round(v * 1000) / 1000), sampleDt: o.res.sampleDt, events: o.res.events, end: o.res.end,
         final: o.res.final, lastLand: o.res.lastLand, carry: o.res.carry, total: o.res.total, apex: o.res.apex, duration: o.res.duration },
     };

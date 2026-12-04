@@ -20,9 +20,11 @@ npx tsx tools/autoplay.ts   # 自動化球洞可達性測試
 - `tools/crop_ui.py` 從參考美術裁切 HUD 按鈕
 
 ## 版本
-目前版本：V3.7（package.json 3.7.0）——12 名角色、晴羽背後視角測試、低功耗排程、WebP 美術管線、對戰電腦（簡單／普通／困難）、芫荽字型、落點距離色階、雙人線上對戰（程式完成，後端待部署）。
+目前版本：V3.9（package.json 3.9.0）——進階擊球：SHOT 長按擊球點面板（連續二維擊球點、前旋／後旋／側旋／複合旋轉）、力量鎖定後方向指令（手機方向鍵／方向鍵＋WASD）、8 種旋轉球、地形有效力量（埋入、坡度、球桿適性）、技巧獎金 GP（同桿數以 GP 定勝負）、待確認獎金與奇蹟進洞演出、對戰結算畫面（第六批美術 E01–E06）。V3.8：訪客自動身分、正式帳號、IndexedDB 存檔與雲端同步、背景音樂；12 名角色、對戰電腦、雙人線上對戰。
+
+進階擊球文件：`docs/ADVANCED_SHOT_SYSTEM.md`、`docs/TERRAIN_PHYSICS.md`、`docs/SKILL_BONUS_SYSTEM.md`。短測：`npm run test:shot`（擊球規則）、`npm run test:net`（資料庫）、`node tools/v39_ui_probe.mjs`（介面，需先 `npm run build` 並啟動 `npx vite preview --port 4173`）。
 大廳「快速開始」＝訓練模式（單人）；「多人對戰」／「比洞賽」→ 對戰電腦或線上對戰。
-線上對戰：Supabase（匿名登入＋Postgres RLS＋Edge Functions 權威物理＋Realtime），詳見 `docs/NETWORK_ARCHITECTURE.md`。未設定 `VITE_SUPABASE_URL`／`VITE_SUPABASE_PUBLISHABLE_KEY` 時線上按鈕顯示「線上設定未完成」，單人與對戰電腦不受影響。
+線上對戰：Supabase（匿名登入＋Postgres RLS＋Edge Functions 權威物理＋Realtime），詳見 `docs/NETWORK_ARCHITECTURE.md`、`docs/AUTH_AND_SAVE_SYSTEM.md`。未設定 `VITE_SUPABASE_URL`／`VITE_SUPABASE_PUBLISHABLE_KEY` 時線上按鈕顯示「線上設定未完成」，單人與對戰電腦不受影響。
 資料庫邏輯測試：`npm run test:net`（本機 PGlite，非跨裝置驗收）
 
 自動測試：`node tools/versus_test.mjs http://localhost:4173/ normal`（玩家回合以完美擊球代打，完整打完一洞並輸出結算）
@@ -34,7 +36,7 @@ npx tsx tools/autoplay.ts   # 自動化球洞可達性測試
 - `npm run assets:audit | optimize | verify | report | watch`
 
 ## 文件
-`docs/GAME_DESIGN.md`、`docs/ART_REQUESTS.md`、`docs/PERFORMANCE_OPTIMIZATION.md`、`docs/ASSET_OPTIMIZATION.md`、`docs/NETWORK_ARCHITECTURE.md`
+`docs/GAME_DESIGN.md`、`docs/ART_REQUESTS.md`、`docs/PERFORMANCE_OPTIMIZATION.md`、`docs/ASSET_OPTIMIZATION.md`、`docs/NETWORK_ARCHITECTURE.md`、`docs/AUTH_AND_SAVE_SYSTEM.md`
 
 字型：芫荽 Iansui（SIL OFL 1.1，`public/fonts/iansui/OFL.txt`）
 

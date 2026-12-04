@@ -1,10 +1,13 @@
 import './fonts.css';
 import './style.css';
-import { loadSave, writeSave, SaveData, expToNext, titleFor } from './save';
+import { initSaves, writeSave, flushSave, store, resetGuestSlot, SaveData, expToNext, titleFor, defaultSave } from './save';
+import { bgm } from './bgm';
+import { services } from './net/services';
 import { CHARACTERS, charById } from './data/gameData';
 import { buildSelect } from './ui/select';
 import { loadCourse } from './game/course';
-import type { Round, HoleResult, VersusConfig, CpuLevel } from './game/round';
+import type { Round, HoleResult, VersusConfig, VersusResult, CpuLevel } from './game/round';
+import { GP } from './data/balance';
 // 電腦程度名稱（與 round.ts 的 CPU_LEVEL 一致；此處不靜態匯入 round 以保留分包載入）
 const CPU_LEVEL_NAME = (l: CpuLevel | 'online') => ({ easy: '簡單', normal: '普通', hard: '困難', online: '線上' })[l];
 import type { OnlineRoom, Snapshot } from './net/online';
@@ -16,8 +19,7 @@ import * as A from './audio';
 import { assets } from './assets';
 
 const app = document.getElementById('app')!;
-let save: SaveData = loadSave();
-A.vol.sfx = save.settings.sfx;
+let save: SaveData = defaultSave();   // 開機時由 initSaves() 從 IndexedDB 載入
 let round: Round | null = null;
 let swReg: ServiceWorkerRegistration | null = null;   // 宣告於最前：startHole 在模組初始化期間就可能呼叫 disposeRound
 
@@ -34,7 +36,7 @@ function goFullscreen() {
     } catch { /* not allowed */ }
   }
 }
-document.addEventListener('pointerdown', () => { goFullscreen(); A.unlockAudio(); }, { capture: true });
+document.addEventListener('pointerdown', () => { goFullscreen(); A.unlockAudio(); bgm.unlock(); }, { capture: true });
 document.addEventListener('dblclick', e => e.preventDefault());
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('contextmenu', e => e.preventDefault());
@@ -106,12 +108,61 @@ const soon = (n: string) => () => toast(`「${n}」將於下一階段開發（�
 function showTitle() {
   disposeRound();
   lastScreen = showTitle;
-  screenStage('title', [
+  bgm.play('hall');
+  // 開始遊戲：直接進入（訪客身分在背景自動建立／恢復，不強制註冊）
+  const { st } = screenStage('title', [
     { id: 'enter', label: '進入遊戲', on: () => save.created ? showLobby() : showSelect() },
     { id: 'guest', label: '訪客遊玩', on: () => save.created ? showLobby() : showSelect() },
-    { id: 'login', label: '帳號登入', on: () => toast('線上帳號於多人伺服器階段開放，目前使用訪客本機存檔') },
+    { id: 'login', label: '帳號登入', on: () => openAccountUI() },
     { id: 'settings', label: '遊戲設定', on: () => showSettings() },
   ]);
+  accountChip(st, 'title');
+}
+// ---------- 帳號入口（右上角小頭像＋身分標籤；點擊開啟登入／帳號管理）----------
+function accountChip(st: HTMLElement, where: 'title' | 'lobby') {
+  const b = el('button', 'acct-chip on-' + where, st) as HTMLButtonElement;
+  const render = () => {
+    const kind = authMod?.acct.kind ?? 'none';
+    const pending = authMod?.acct.pendingEmail && kind !== 'account';
+    b.innerHTML = `<img src="${charById(save.charId).avatar}" alt=""><span><b>${esc(save.name)}</b><small class="${kind}">${kind === 'account' ? '已登入' : pending ? '等待信箱認證' : authBooted ? '訪客' : '連線中…'}</small></span>`;
+  };
+  render(); chipRender = render;
+  b.addEventListener('pointerup', e => { e.stopPropagation(); A.sfxTick(true); openAccountUI(); });
+}
+let chipRender: (() => void) | null = null;
+const esc = (x: string) => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+// 帳號模組（含 Supabase SDK）按需載入；開機後於背景載入並建立／恢復訪客身分
+let authMod: typeof import('./net/auth') | null = null; let authBooted = false;
+let authLoading: Promise<typeof import('./net/auth') | null> | null = null;
+function loadAuth() {
+  return authLoading ??= (async () => {
+    if (!ONLINE_READY) { services.set('auth', 'down', '伺服器設定未完成'); authBooted = true; return null; }
+    try {
+      const m = await import('./net/auth'); authMod = m;
+      m.hooks.toast = (t) => toast(t, 3500);
+      m.hooks.onSaveReplaced = (ns) => { const changed = ns !== save; save = ns; A.vol.sfx = save.settings.sfx; bgm.setVolume(save.settings.bgm); if (changed) { atlasCache = null; refreshScreen(); } };
+      m.hooks.onIdentityChange = () => { if (onlineRoom) { onlineRoom.close(); onlineRoom = null; } };
+      m.onAccount(() => chipRender?.());
+      const notice = await m.bootAuth();
+      authBooted = true; chipRender?.();
+      if (notice) handleNotice(notice);
+      return m;
+    } catch (e) { authBooted = true; services.set('auth', 'down', (e as Error).message); chipRender?.(); return null; }
+  })();
+}
+function refreshScreen() { if (!round && lastScreen && !document.querySelector('.overlay:not(.acct-ov)')) lastScreen(); else chipRender?.(); }
+async function openAccountUI(view?: Parameters<typeof import('./ui/account').openAccount>[1]) {
+  if (!ONLINE_READY) { toast('帳號服務設定未完成（單人遊戲不受影響）'); return; }
+  toast('讀取帳號服務…', 900);
+  await loadAuth();
+  const ui = await import('./ui/account');
+  ui.openAccount({ toast, onReplaced: () => { if (authMod) authMod.hooks.onSaveReplaced(store.data!); chipRender?.(); }, sfx: () => A.sfxTick() }, view);
+}
+function handleNotice(n: import('./net/auth').Notice) {
+  if (n.type === 'recovery') openAccountUI('reset');
+  else if (n.type === 'bind-done') { toast('電子信箱認證成功', 3000); openAccountUI('setpw'); }
+  else if (n.type === 'email-changed') toast('電子信箱已更新', 3000);
+  else if (n.type === 'link-error') { toast(n.msg, 4500); openAccountUI(); }
 }
 
 // ---------- 選角（V3.3 動態人物、最多三人順位展示） ----------
@@ -140,7 +191,7 @@ function showSelect() {
     sfx: { tick: (hi) => A.sfxTick(hi), chime: (f, s, p) => A.chime(f, s, p) },
     onConfirm: (lineup) => {
       const n = input.value.trim() || save.name || '飛天球手';
-      save.name = n; save.lineup = lineup; save.charId = lineup[0]; save.created = true; writeSave(save);
+      save.name = n; save.lineup = lineup; save.charId = lineup[0]; save.created = true; writeSave(save, true);
       atlasCache = null;
       showLobby();
     },
@@ -157,6 +208,8 @@ function showLobby() {
   disposeRound();
   const play = () => startHole();   // 快速開始＝訓練模式（單人）
   lastScreen = showLobby;
+  bgm.play('hall');
+  void flushSave(); void authMod?.sync('lobby');   // 返回大廳：寫入本機存檔、正式帳號同步雲端
   const { st, v } = screenStage('lobby', [
     { id: 'quick', label: '快速開始', on: play },
     { id: 'tour', label: '單人巡迴賽', on: soon('單人巡迴賽') },
@@ -186,8 +239,9 @@ function showLobby() {
     { id: 'tFriend', label: '好友', on: soon('好友系統'), round: true },
     { id: 'tBell', label: '通知', on: soon('通知'), round: true },
     { id: 'tSet', label: '設定', on: () => showSettings(), round: true },
-    { id: 'profile', label: '個人資料', on: () => showRecords(), round: true },
+    { id: 'profile', label: '個人資料', on: () => openAccountUI(), round: true },
   ]);
+  accountChip(st, 'lobby');
   const need = expToNext(save.level);
   overlayLabel(st, v, 'oLv', `<b>Lv.${save.level}</b><span class="xp"><i style="width:${save.exp / need * 100}%"></i></span><small>${(save.exp / need * 100).toFixed(1)}%</small>`, 'lvpatch');
   overlayLabel(st, v, 'oCoin', `${save.coins.toLocaleString()}`, 'coinpatch');
@@ -199,11 +253,27 @@ function showLobby() {
     if (pf) { pf.classList.add('ui-btn', 'avatar'); pf.innerHTML = `<img src="${ch.avatar}" alt="">`; }
     overlayLabel(st, v, 'oCoin', '', 'coinicon');
     // 大廳人物：目前使用球手的正式立繪（點擊進入選角），與「更換球手」按鈕
-    const fig = el('button', 'lobby-fig', st, `<img src="${ch.portrait}" alt="${ch.name}">`) as HTMLButtonElement;
+    const fig = el('button', 'lobby-fig', st, `<img src="${ch.portrait}" alt="${ch.name}"><i class="fig-hit"></i>`) as HTMLButtonElement;
     fig.style.setProperty('--cc', ch.color);
     const fx = 560, fy = 800, fh = 760;
     fig.style.left = `${fx / v.w * 100}%`; fig.style.top = `${(fy - fh) / v.h * 100}%`; fig.style.height = `${fh / v.h * 100}%`;
     fig.addEventListener('pointerup', () => { A.sfxTick(true); showSelect(); });
+    // 人物腳部擋到下方選單時：重疊的部分改成半透明，且點擊會穿透到選單按鈕
+    const im = fig.querySelector('img') as HTMLImageElement;
+    const fadeFeet = () => {
+      if (!fig.isConnected) { removeEventListener('resize', fadeFeet); return; }
+      const r = im.getBoundingClientRect(); if (!r.height) return;
+      let cut = Infinity;
+      st.querySelectorAll<HTMLElement>('.spot').forEach(b => {
+        if (b === fig || b.classList.contains('lobby-change')) return;
+        const q = b.getBoundingClientRect();
+        if (q.right > r.left + r.width * 0.2 && q.left < r.right - r.width * 0.2 && q.top < r.bottom && q.bottom > r.top + r.height * 0.5) cut = Math.min(cut, q.top);
+      });
+      const frac = cut === Infinity ? 1 : Math.max(0.5, (cut - r.top) / r.height);
+      fig.classList.toggle('feet-fade', frac < 1); fig.style.setProperty('--cut', String(frac));
+    };
+    if (im.complete) fadeFeet(); else im.addEventListener('load', fadeFeet, { once: true });
+    addEventListener('resize', fadeFeet);
     const chg = el('button', 'spot ui-btn gold lobby-change', st, '<span>更換球手</span>');
     setRect(chg, v, [132, 690, 190, 58]);
     chg.addEventListener('pointerup', () => { A.sfxTick(true); showSelect(); });
@@ -224,18 +294,21 @@ function showSettings() {
     <p class="note">省電：降低 3D 更新頻率與解析度，力量條維持流暢。平衡：一般手機預設，操作與球體飛行最高 60 FPS。高畫質：提高解析度與環境效果，最高 60 FPS。四種模式人物立繪與介面清晰度相同。</p>
     <label class="opt"><input type="checkbox" id="pp" ${s.perfPanel ? 'checked' : ''}> 開發者效能診斷面板（球場中顯示）</label>
     <label class="opt">音效音量 <input type="range" min="0" max="1" step="0.05" value="${s.sfx}" id="sfx"></label>
+    <label class="opt">音樂音量 <input type="range" min="0" max="1" step="0.05" value="${s.bgm}" id="bgmv"></label>
     <label class="opt"><input type="checkbox" id="fx" ${s.shortFx ? 'checked' : ''}> 縮短特效演出</label>
     <label class="opt"><input type="checkbox" id="hap" ${s.haptics ? 'checked' : ''}> 震動回饋</label>
-    <div class="row2"><div class="pbtn" id="export">匯出存檔</div><div class="pbtn" id="reset">重置存檔</div></div>
+    <div class="row2"><div class="pbtn gold" id="acct">帳號管理</div><div class="pbtn" id="export">匯出存檔</div></div>
+    ${authMod?.acct.kind === 'account' ? '' : '<div class="row2"><div class="pbtn" id="reset">重置訪客存檔</div></div>'}
     <p class="note">操作：空白鍵擊球・A/D 方向・Q/E 換桿・方向鍵輸入球技・拖曳旋轉視角・滾輪縮放・Tab 俯視・R 重置・Esc 暫停</p>`,
     (m) => {
-      const sv = () => { s.quality = (m.querySelector('#q') as HTMLSelectElement).value as any; s.perfPanel = (m.querySelector('#pp') as HTMLInputElement).checked; round?.setPowerMode(s.quality); round?.togglePerfPanel(s.perfPanel); s.sfx = +(m.querySelector('#sfx') as HTMLInputElement).value; s.shortFx = (m.querySelector('#fx') as HTMLInputElement).checked; s.haptics = (m.querySelector('#hap') as HTMLInputElement).checked; A.vol.sfx = s.sfx; writeSave(save); };
+      const sv = () => { s.quality = (m.querySelector('#q') as HTMLSelectElement).value as any; s.perfPanel = (m.querySelector('#pp') as HTMLInputElement).checked; round?.setPowerMode(s.quality); round?.togglePerfPanel(s.perfPanel); s.sfx = +(m.querySelector('#sfx') as HTMLInputElement).value; s.shortFx = (m.querySelector('#fx') as HTMLInputElement).checked; s.haptics = (m.querySelector('#hap') as HTMLInputElement).checked; A.vol.sfx = s.sfx; s.bgm = +(m.querySelector('#bgmv') as HTMLInputElement).value; bgm.setVolume(s.bgm); writeSave(save); };
       m.addEventListener('change', sv); m.addEventListener('input', sv);
       m.querySelector('#export')!.addEventListener('pointerup', () => {
         const blob = new Blob([JSON.stringify(save, null, 1)], { type: 'application/json' });
         const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'skygolf_save.json'; a.click();
       });
-      m.querySelector('#reset')!.addEventListener('pointerup', () => { if (confirm('確定要清除所有進度？')) { localStorage.removeItem('skygolf_save'); save = loadSave(); m.remove(); showTitle(); } });
+      m.querySelector('#acct')!.addEventListener('pointerup', () => { m.remove(); openAccountUI(); });
+      m.querySelector('#reset')?.addEventListener('pointerup', async () => { if (confirm('重置後，這台裝置的訪客進度（等級、金幣、道具、紀錄）將永久消失且無法復原。確定要重置嗎？')) { save = await resetGuestSlot(); m.remove(); showTitle(); } });
     });
 }
 function showShop() {
@@ -245,7 +318,7 @@ function showShop() {
       const c = (e.target as HTMLElement).closest('[data-buy]') as HTMLElement; if (!c) return;
       const it = list.find(i => i.id === c.dataset.buy)!;
       if (save.coins < it.p) { toast('金幣不足'); return; }
-      save.coins -= it.p; save.items[it.id] = (save.items[it.id] || 0) + 1; writeSave(save);
+      save.coins -= it.p; save.items[it.id] = (save.items[it.id] || 0) + 1; writeSave(save, true); void authMod?.sync('purchase');
       c.querySelector('small')!.textContent = `持有 ${save.items[it.id]}`; m.querySelector('h3 small')!.textContent = `金幣 ${save.coins.toLocaleString()}`; toast(`購買 ${it.n}`);
     }));
 }
@@ -268,7 +341,7 @@ function showVersusMenu() {
   let cpuId = 'random';
   modal('多人對戰', `
     <div class="vs-modes">
-      <div class="vs-card on"><b>對戰電腦</b><small>與電腦球手輪流擊球，桿數少者獲勝</small></div>
+      <div class="vs-card on"><b>對戰電腦</b><small>與電腦球手輪流擊球，桿數少者獲勝（同桿比技巧獎金）</small></div>
       <div class="vs-card net ${ONLINE_READY ? '' : 'dis'}"><b>線上對戰</b><small>${ONLINE_READY ? '與真人玩家輪流擊球（建立或加入房間）' : '伺服器設定未完成（單人模式不受影響）'}</small></div>
     </div>
     <h4 class="vs-h">電腦程度</h4>
@@ -302,6 +375,8 @@ let lastMode: { practice: boolean; vs?: VersusConfig } = { practice: false };
 async function startHole(practice = false, vs?: VersusConfig, online?: OnlineRoom) {
   disposeRound();
   lastMode = { practice, vs };
+  // 練習場（碧海晴灣）播放 bay；其他比賽不播背景音樂（保留擊球音效清晰）
+  if (practice) { bgm.prefetch('bay'); bgm.play('bay'); } else bgm.stop();
   const title = online ? `線上對戰：房間 ${online.snap!.room.code}` : vs ? `對戰電腦：${charById(vs.cpuId).name}（${CPU_LEVEL_NAME(vs.level)}）` : practice ? '練習場' : '訓練模式';
   app.innerHTML = `<div class="loading" style="background-image:linear-gradient(180deg,rgba(0,0,0,0) 70%,rgba(6,30,70,.45)),url(art/ui/loading_bihai.webp)"><div class="ld-glow"><div class="ld-logo" style="background-image:url(art/ui/logo_mid.webp)"></div></div><div class="ld-bar"><i></i></div><p>${title}　正在前往 碧海晴灣…</p></div>`;
   const [{ Round }, course] = await Promise.all([import('./game/round'), loadCourse('bihai')]);
@@ -340,9 +415,15 @@ function showResult(r: HoleResult) {
   if (r.name === 'GIVE UP') coins = 20;
   // 對戰電腦獎勵：勝利依難度加成，平手少量
   const vsr = r.versus;
-  const vsBonus = vsr ? (vsr.outcome === 'win' ? ({ easy: 100, normal: 200, hard: 350, online: 300 }[vsr.level] ?? 0) : vsr.outcome === 'draw' ? 60 : 0) : 0;
+  // 對戰電腦獎勵在本機計算；線上對戰獎勵一律由伺服器確認勝負後發放（不信任本機數值）
+  const isOnline = vsr?.level === 'online';
+  const vsBonus = vsr && !isOnline ? (vsr.outcome === 'win' ? ({ easy: 100, normal: 200, hard: 350 } as Record<string, number>)[vsr.level] ?? 0 : vsr.outcome === 'draw' ? 60 : 0) : 0;
   coins += vsBonus;
-  if (vsr) { const st = save.stats as any; st.vs = st.vs || { win: 0, lose: 0, draw: 0 }; st.vs[vsr.outcome]++; }
+  if (vsr) { const st = save.stats as any; const k = isOnline ? 'onlineVs' : 'vs'; st[k] = st[k] || { win: 0, lose: 0, draw: 0 }; st[k][vsr.outcome]++; }
+  const matchId = isOnline ? onlineRoom?.snap?.match?.id : undefined;
+  // 技巧獎金 GP 依經濟系統轉換金幣（每 10 GP＝1 金幣，上限 300）；線上對戰的轉換由伺服器確認後發放
+  const gpCoins = isOnline ? 0 : Math.min(GP.coinCapPerMatch, Math.floor((r.stats?.gp || 0) * GP.coinPerGp));
+  coins += gpCoins;
   const exp = 40 + Math.max(0, -diff) * 30 + r.perfects * 5 + (diff <= 0 ? 20 : 0);
   save.coins += coins; save.exp += exp;
   let up = 0;
@@ -353,7 +434,11 @@ function showResult(r: HoleResult) {
   const key = 'bihai-1';
   const newBest = r.name !== 'GIVE UP' && (!save.stats.best[key] || r.strokes < save.stats.best[key]);
   if (newBest) save.stats.best[key] = r.strokes;
-  writeSave(save);
+  writeSave(save, true);
+  const firstMatch = save.stats.holes === 1;
+  void authMod?.sync('result');
+  if (matchId && authMod) authMod.claimOnlineReward(matchId).then(c => { if (c && c.granted > 0) toast(`伺服器已確認對戰結果與技巧獎金：獲得 ${c.granted} 金幣`, 3500); });
+  if (vsr) { showVersusResult(r, vsr, { coins, exp, up, gpCoins, isOnline }); return; }
   const cls = r.name === 'GIVE UP' ? 'over' : r.holeInOne ? 'hio' : diff < 0 ? 'under' : diff === 0 ? 'par' : 'over';
   const need = expToNext(save.level);
   const ov = el('div', 'overlay result', app);
@@ -363,23 +448,22 @@ function showResult(r: HoleResult) {
       <div class="res-badge"><div class="ho-rays"></div><div class="ho-ribbon"><span>${r.name}</span></div></div>
       <div class="res-strokes"><b>${r.strokes}</b><small>桿</small><i>${r.name === 'GIVE UP' ? '—' : diff === 0 ? 'E' : (diff > 0 ? '+' : '') + diff}</i></div>
       ${newBest ? '<div class="res-best">★ 新紀錄 NEW RECORD</div>' : ''}
-      ${vsr ? `<div class="res-vs o-${vsr.outcome}"><b>${{ win: 'WIN 勝利', lose: 'LOSE 落敗', draw: 'DRAW 平手' }[vsr.outcome]}</b>
-        <div class="vs-line"><span>${save.name}</span><i>${r.name === 'GIVE UP' ? '棄權' : r.strokes + ' 桿'}</i></div>
-        <div class="vs-line"><img src="${vsr.cpuAvatar}" alt=""><span>${vsr.level === 'online' ? vsr.cpuName + '（線上）' : `電腦 ${vsr.cpuName}（${CPU_LEVEL_NAME(vsr.level)}）`}</span><i>${vsr.cpuResult === 'GIVE UP' ? '棄權' : vsr.cpuStrokes + ' 桿'}</i></div>
-        ${vsBonus ? `<small>對戰獎勵 +${vsBonus} 金幣</small>` : ''}</div>` : ''}
     </div>
     <div class="res-right">
       <div class="res-stats">
         <div><span>完美擊球</span><b>${r.perfects}</b></div>
         <div><span>特殊球技</span><b>${r.skillUsed}</b></div>
         <div><span>最遠開球</span><b>${r.longest ? (r.longest * 1.0936).toFixed(0) + '<small>yd</small>' : '—'}</b></div>
+        <div class="gp"><span>技巧獎金</span><b>${(r.stats?.gp || 0).toLocaleString()}<small>GP</small></b></div>
       </div>
+      ${gpCoins ? `<div class="res-gpconv">技巧獎金轉換 +${gpCoins} 金幣</div>` : ''}
       <div class="res-rewards">
         <div class="rw coin"><i></i><span>金幣</span><b data-to="${coins}">+0</b></div>
         <div class="rw exp"><i></i><span>經驗值</span><b data-to="${exp}">+0</b></div>
       </div>
       <div class="res-level"><span class="lv">Lv.${save.level}${up ? '<em>LEVEL UP!</em>' : ''}</span><div class="lvbar"><i style="width:${save.exp / need * 100}%"></i></div><small>${save.exp} / ${need}</small></div>
       <div class="res-btns"><button class="rb again" id="again">再打一次</button><button class="rb lobby" id="lobby">返回大廳</button></div>
+      ${firstMatch && authMod?.acct.kind !== 'account' && ONLINE_READY ? '<div class="res-bind"><span>綁定電子信箱，即可在更換手機或清除瀏覽器資料後恢復遊戲進度。</span><b id="bindhint">綁定帳號</b></div>' : ''}
     </div></div>`;
   ov.querySelectorAll<HTMLElement>('[data-to]').forEach(b => {
     const to = +b.dataset.to!, t0 = performance.now();
@@ -387,26 +471,110 @@ function showResult(r: HoleResult) {
     requestAnimationFrame(step);
   });
   ov.querySelector('#again')!.addEventListener('pointerup', () => startHole(lastMode.practice, lastMode.vs));
-  if (vsr) (ov.querySelector('#again') as HTMLElement).textContent = vsr.level === 'online' ? '回到房間' : '再戰一場';
-  if (vsr?.level === 'online' && onlineRoom) {
-    const again = ov.querySelector('#again') as HTMLElement;
-    const fresh = again.cloneNode(true) as HTMLElement; again.replaceWith(fresh);
-    fresh.addEventListener('pointerup', () => { disposeRound(); showLobby(); showOnlineRoom(onlineRoom!); });
-  }
   ov.querySelector('#lobby')!.addEventListener('pointerup', () => showLobby());
+  ov.querySelector('#bindhint')?.addEventListener('pointerup', () => openAccountUI('register'));
+}
+
+/** 對戰結算（第六批 E06 版面參考）：雙方角色立繪、名稱、桿數、技巧獎金與統計全部動態填入 */
+function showVersusResult(r: HoleResult, v: VersusResult, rw: { coins: number; exp: number; up: number; gpCoins: number; isOnline: boolean }) {
+  const me = r.stats, op = v.cpuStats;
+  const myName = v.myName || save.name || '玩家';
+  const opName = v.level === 'online' ? v.cpuName : `電腦・${v.cpuName}`;
+  const badge = (o: 'win' | 'lose' | 'draw') => `<div class="vsr-badge b-${o}">${o === 'win' ? 'WIN' : o === 'lose' ? 'LOSE' : 'DRAW'}</div>`;
+  const opOutcome = v.outcome === 'win' ? 'lose' : v.outcome === 'lose' ? 'win' : 'draw';
+  const yd = (m: number) => m > 0 ? `${Math.round(m * 1.0936)}<small>yd</small>` : '—';
+  const mt = (m: number) => m > 0 ? `${m.toFixed(1)}<small>m</small>` : '—';
+  const rows: [string, string, string, string][] = [
+    ['優異擊球', '🏆', String(me.perfects), String(op.perfects)],
+    ['特殊球技', '✦', String(me.specials + me.spinShots), String(op.specials + op.spinShots)],
+    ['最長開球', '⛳', yd(me.longestDrive), yd(op.longestDrive)],
+    ['最長進洞', '◎', mt(me.longestHoled), mt(op.longestHoled)],
+    ['最長推桿進洞', '◉', mt(me.longestPutt), mt(op.longestPutt)],
+    ['鳥球 Birdie', '🐦', String(me.birdies), String(op.birdies)],
+    ['老鷹 Eagle', '🦅', String(me.eagles), String(op.eagles)],
+    ['一桿進洞', '★', String(me.hio), String(op.hio)],
+  ];
+  const CAT: [string, string][] = [['perfect', '優異擊球'], ['spin', '旋轉球'], ['special', '特殊球技'], ['drive', '遠距離開球'], ['landing', '精準落點'], ['pin', '碰旗桿'], ['around', '繞過障礙'], ['lucky', '遠距離進洞'], ['bunker', '沙坑進洞'], ['score', '成績獎金']];
+  const winner = v.outcome === 'win' ? myName : v.outcome === 'lose' ? opName : '';
+  const loser = v.outcome === 'win' ? opName : myName;
+  const reason = v.decided === 'forfeit' ? `${loser} 中途離開，${winner} 獲勝` : v.decided === 'gp' ? `桿數相同，${winner} 以較高的技巧獎金獲勝！`
+    : v.decided === 'draw' ? '桿數與技巧獎金完全相同，雙方平手！' : `${winner} 以較少的桿數獲勝（${v.outcome === 'win' ? r.strokes : v.cpuStrokes} 比 ${v.outcome === 'win' ? v.cpuStrokes : r.strokes} 桿）`;
+  const score = (st: number, res: string) => res === 'GIVE UP' || res === '—' && !st ? '棄' : String(st);
+  const side = (who: 'me' | 'op', name: string, charId: string, strokes: string, result: string, gp: number, o: 'win' | 'lose' | 'draw') => `
+    <div class="vsr-side ${who} o-${o}">
+      <div class="vsr-por" style="background-image:url(${charById(charId).portrait})"></div>
+      ${badge(o)}
+      <div class="vsr-info"><div class="vsr-nm">${o === 'win' ? '<i class="crown">👑</i>' : ''}${name}</div>
+        <div class="vsr-lab">總桿數</div><b class="vsr-strokes">${strokes}</b><small class="vsr-res">${result}</small>
+        <div class="vsr-lab">技巧獎金</div><b class="vsr-gp"><i class="coin"></i>${gp.toLocaleString()}<small>GP</small></b></div>
+    </div>`;
+  const ov = el('div', 'overlay result vsr', app);
+  ov.innerHTML = `<div class="vsr-card o-${v.outcome}">
+    <div class="vsr-title"><span>對戰結算</span><small>飛天高球 SKY GOLF・碧海晴灣 HOLE 1・PAR ${r.par}</small></div>
+    <div class="vsr-body">
+      ${side('me', myName, r.charId, score(r.strokes, r.name), r.name === 'GIVE UP' ? '棄權' : r.name, me.gp, v.outcome)}
+      <div class="vsr-mid">
+        <div class="vsr-mh">比賽結果</div>
+        <div class="vsr-tabs"><b class="on" data-t="stats">詳細數據</b><b data-t="gp">獎金明細</b></div>
+        <table class="vsr-tbl t-stats">${rows.map(([l, ic, a, b]) => `<tr><td>${a}</td><th><i>${ic}</i>${l}</th><td>${b}</td></tr>`).join('')}</table>
+        <table class="vsr-tbl t-gp" hidden>${CAT.map(([k, l]) => `<tr><td>${(me.byCat[k] || 0).toLocaleString()}</td><th>${l}</th><td>${(op.byCat[k] || 0).toLocaleString()}</td></tr>`).join('')}
+          <tr class="sum"><td>${me.gp.toLocaleString()}</td><th>總技巧獎金</th><td>${op.gp.toLocaleString()}</td></tr></table>
+      </div>
+      ${side('op', opName, v.cpuCharId, score(v.cpuStrokes, v.cpuResult), v.cpuResult === 'GIVE UP' ? '棄權' : v.cpuResult, op.gp, opOutcome)}
+    </div>
+    <div class="vsr-reason"><i>🏆</i>${reason}</div>
+    <div class="vsr-rw"><span>金幣 <b>+${rw.coins.toLocaleString()}</b></span>${rw.gpCoins ? `<span>（含技巧獎金轉換 +${rw.gpCoins}）</span>` : rw.isOnline ? '<span>勝負獎勵與技巧獎金轉換由伺服器確認後發放</span>' : ''}<span>經驗值 <b>+${rw.exp}</b></span><span>Lv.${save.level}${rw.up ? ' <em>LEVEL UP!</em>' : ''}</span></div>
+    <div class="vsr-btns">
+      <button class="vb lobby" id="v-lobby"><i>⌂</i>返回大廳</button>
+      <button class="vb replay off" id="v-replay" aria-disabled="true"><i>▶</i>觀看回放<small>尚未開放</small></button>
+      <button class="vb again" id="v-again"><i>✕</i>再戰一場</button>
+      <button class="vb cont" id="v-cont"><i>👥</i>${v.level === 'online' ? '同場續戰' : '更換對手'}</button>
+    </div></div>`;
+  ov.querySelectorAll<HTMLElement>('.vsr-tabs b').forEach(b => b.addEventListener('pointerup', () => {
+    ov.querySelectorAll('.vsr-tabs b').forEach(x => x.classList.toggle('on', x === b));
+    (ov.querySelector('.t-stats') as HTMLElement).hidden = b.dataset.t !== 'stats';
+    (ov.querySelector('.t-gp') as HTMLElement).hidden = b.dataset.t !== 'gp';
+  }));
+  ov.querySelector('#v-lobby')!.addEventListener('pointerup', () => { disposeRound(); showLobby(); });
+  ov.querySelector('#v-replay')!.addEventListener('pointerup', () => toast('回放功能尚未開放', 1600));
+  const room = v.level === 'online' ? onlineRoom : null;
+  ov.querySelector('#v-again')!.addEventListener('pointerup', async () => {
+    if (v.level !== 'online') { startHole(false, lastMode.vs); return; }
+    if (!room) { showLobby(); return; }
+    // 線上：回到同一房間並立即準備（房主由房間畫面開始下一場）
+    disposeRound(); showLobby(); showOnlineRoom(room);
+    if (!room.isHost) { const rr = await room.ready(true, save.charId); if (!rr.ok) toast('準備失敗，請在房間畫面重試'); }
+  });
+  ov.querySelector('#v-cont')!.addEventListener('pointerup', () => {
+    if (v.level !== 'online') { disposeRound(); showLobby(); showVersusMenu(); return; }
+    if (!room) { showLobby(); return; }
+    disposeRound(); showLobby(); showOnlineRoom(room);    // 回到同一房間（可換角色、聊天後再開始）
+  });
 }
 
 // ---------- 啟動 ----------
 const params = new URLSearchParams(location.search);
-loadScreens().then(() => {
-if (params.has('play')) { save.created = true; startHole(); }
-else if (params.has('lobby')) showLobby();
-else if (params.has('select')) showSelect();
-else showTitle();
-});
+(async () => {
+  // 1) 本機存檔（IndexedDB）  2) 網址帶有認證回呼時，先處理認證再初始化遊戲路由  3) 其餘情況背景建立／恢復訪客
+  save = await initSaves();
+  services.set('local', store.idbOk ? 'ok' : 'limited', store.idbOk ? '' : '使用備用儲存');
+  A.vol.sfx = save.settings.sfx; bgm.setVolume(save.settings.bgm);
+  const authCallback = /[?&]auth=|access_token=|error_code=|[#&]error=/.test(location.search + location.hash);
+  if (authCallback) await loadAuth();
+  await loadScreens();
+  if (params.has('play')) { save.created = true; startHole(); }
+  else if (params.has('lobby')) showLobby();
+  else if (params.has('select')) showSelect();
+  else showTitle();
+  if (!authCallback) setTimeout(() => void loadAuth(), 400);
+})();
 
 // 網頁背景休眠：音效引擎隨頁面可見性暫停／恢復（3D 渲染由 PerfManager 處理）
-document.addEventListener('visibilitychange', () => { if (document.hidden) A.suspendAudio(); else A.resumeAudio(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { A.suspendAudio(); void flushSave(); void authMod?.sync('hidden'); }   // 切到背景：立即寫入本機存檔、正式帳號同步
+  else A.resumeAudio();
+});
+addEventListener('pagehide', () => { void flushSave(); });
 
 // Service Worker：版本化快取（版本＝美術清單雜湊）。新版本等到「沒有在擊球」時才接管，對戰／擊球期間延後更新
 function swTrySkip() {
@@ -429,12 +597,15 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 const ERR = (e: any) => onlineRoom?.errText(e) || e?.message || '連線失敗';
 async function showOnlineLobby(code?: string) {
   if (!ONLINE_READY) { toast('線上對戰伺服器設定未完成'); return; }
+  if (!navigator.onLine) { toast('網路未連線：可先進行離線單人遊戲'); return; }
+  if (services.maintenance.has('rooms')) { toast('多人房間服務維護中，單人遊戲與帳號功能不受影響'); return; }
+  await loadAuth();
   const { OnlineRoom: OR } = await import('./net/online');
   if (onlineRoom) { showOnlineRoom(onlineRoom); return; }
   // 重新整理後自動回到原房間（伺服器辨識同一玩家，不會佔新座位）
   if (!code) { const r = await OR.resume(save.name, save.charId); if (r) { onlineRoom = r; showOnlineRoom(r); return; } }
   modal('線上對戰', `
-    <p class="note">以訪客身分連線（每台裝置是獨立玩家）。出戰角色：<b>${charById(save.charId).name}</b>　暱稱：<b>${save.name}</b></p>
+    <p class="note">${authMod?.acct.kind === 'account' ? `以正式帳號連線（${authMod.maskEmail(authMod.acct.email)}）` : '以訪客身分連線（綁定信箱後可跨裝置使用同一個玩家）'}。出戰角色：<b>${charById(save.charId).name}</b>　暱稱：<b>${esc(save.name)}</b></p>
     <div class="row4 net-row"><div class="pbtn gold" id="n-create">建立房間</div><label class="opt"><input type="checkbox" id="n-pub"> 公開房間</label>
       <input id="n-code" class="net-code" maxlength="6" placeholder="房間代碼" value="${code || ''}"><div class="pbtn" id="n-join">加入</div></div>
     <h4 class="vs-h">公開房間 <span class="pbtn mini" id="n-ref">重新整理</span></h4>

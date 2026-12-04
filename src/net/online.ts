@@ -4,6 +4,7 @@ import type { RealtimeChannel } from '@supabase/supabase-js';
 import { call, errText, type ApiErr, type ApiResult } from './api';
 import { ensureSession, sb } from './sb';
 import { local } from './local';
+import { services } from './services';
 import type { ShotInput } from '../game/rules';
 
 export interface Member { user_id: string; seat: number; nickname: string; char_id: string; ready: boolean }
@@ -53,7 +54,7 @@ export class OnlineRoom {
     this.lastEventId = Math.max(this.lastEventId, s.lastEventId || 0);
     this.onSnapshot(s);
   }
-  private setConn(s: ConnState) { if (this.state !== s) { this.state = s; this.onConn(s); } }
+  private setConn(s: ConnState) { if (this.state !== s) { this.state = s; this.onConn(s); services.set('realtime', s === 'online' ? 'ok' : s === 'offline' ? 'offline' : 'down', s); } }
 
   // ---------- Realtime ----------
   private start() {

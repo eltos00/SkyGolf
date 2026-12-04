@@ -49,5 +49,5 @@ self.addEventListener('fetch', (e) => {
   const p = url.pathname;
   if (req.mode === 'navigate' || /\.(html|json|webmanifest)$/.test(p)) { e.respondWith(networkFirst(req)); return; }
   if (/\/assets\/[^/]+-[\w-]{6,}\.(js|css)$/.test(p)) { e.respondWith(cacheFirst(req, CORE)); return; }   // 內容雜湊檔名
-  if (/\.(webp|png|jpe?g|gif|mp3|ogg|wav|woff2)$/.test(p)) { e.respondWith(cacheFirst(req, ART)); return; }
+  if (/\.(webp|png|jpe?g|gif|mp3|ogg|m4a|wav|woff2)$/.test(p)) { e.respondWith(cacheFirst(req, ART)); return; }
 });

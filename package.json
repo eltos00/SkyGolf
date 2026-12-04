@@ -1,6 +1,6 @@
 {
   "name": "sky-golf",
-  "version": "3.7.0",
+  "version": "3.9.0",
   "description": "",
   "main": "index.js",
   "scripts": {
@@ -16,7 +16,8 @@
     "postbuild": "node scripts/optimize-assets.mjs verify",
     "perf:probe": "node tools/perf_probe.mjs http://localhost:4173/ docs/perf-probe.json",
     "test:net": "node scripts/sync-shared.mjs && tsx tools/net_db_test.ts",
-    "sync:shared": "node scripts/sync-shared.mjs"
+    "sync:shared": "node scripts/sync-shared.mjs",
+    "test:shot": "tsx tools/v39_shot_test.ts"
   },
   "keywords": [],
   "author": "",
