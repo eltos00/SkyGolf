@@ -18,7 +18,9 @@
     "test:net": "node scripts/sync-shared.mjs && tsx tools/net_db_test.ts",
     "sync:shared": "node scripts/sync-shared.mjs",
     "test:shot": "tsx tools/v39_shot_test.ts",
-    "test:prog": "tsx tools/v40_progression_test.ts"
+    "test:prog": "tsx tools/v40_progression_test.ts",
+    "test:charge": "tsx tools/v41_charge_test.ts && python3 tools/charge_asset_check.py",
+    "assets:charge": "python3 tools/charge_convert.py"
   },
   "keywords": [],
   "author": "",

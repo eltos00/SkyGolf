@@ -108,4 +108,13 @@ export const GP = {
 };
 
 /** 線上對戰：房間共同規則（固定標準模式，不使用輕鬆模式輔助與道具） */
-export const ONLINE_RULE = { easy: false, items: false, energyStart: 100 };
+export const ONLINE_RULE = { easy: true, items: false, energyStart: 100 };
+/**
+ * 比賽規則（依比賽種類）：自由對戰／多人房間可自由開啟輕鬆模式；錦標賽（大會）不可使用輕鬆模式，但可使用球技。
+ * 輕鬆模式是各玩家自己的選擇，伺服器依每一桿送出的 easy 旗標與本規則判定是否採用。
+ */
+export type MatchKind = 'free' | 'tournament';
+export const MATCH_RULES: Record<MatchKind, { easy: boolean; skills: boolean; items: boolean }> = {
+  free: { easy: true, skills: true, items: false },
+  tournament: { easy: false, skills: true, items: false },
+};

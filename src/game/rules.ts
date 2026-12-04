@@ -8,7 +8,7 @@ import { BAR, planShot, zonesFor, lieInfo, clampSpin, spinStrength, type Grade, 
 import { CLUBS, SKILLS, charById, charWithStats, type ClubDef, type Arrow } from '../data/gameData';
 import { abilityMul, TALENT_RULE, type Stat5 } from '../data/progression';
 import { evalShotBonus, accumulate, curvedAround, normStats, type BonusEvent, type MatchStats } from './bonus';
-import { GP, ONLINE_RULE } from '../data/balance';
+import { GP, ONLINE_RULE, MATCH_RULES, type MatchKind } from '../data/balance';
 
 export const PUTT_RANGES = [5, 10, 20, 30];
 /** 放棄門檻：超過標準桿 +6 自動放棄 */
@@ -20,6 +20,7 @@ export interface ShotInput {
   spinX?: number; spinY?: number;          // 擊球點（單位圓內）
   cmd?: Arrow[];                           // 力量鎖定後輸入的方向指令序列
   skillId?: string | null;                 // 選擇的高階球技
+  easy?: boolean;                          // 玩家開啟輕鬆模式（錦標賽不採用）
 }
 export interface ShotOutcome {
   grade: Grade; res: SimResult;
@@ -29,7 +30,7 @@ export interface ShotOutcome {
   bonus: BonusEvent[]; gpAdded: number; stats: MatchStats;   // stats：本桿之後的比賽統計（含 GP、能量、連續優異擊球）
 }
 /** 比賽中的權威狀態（擊球前） */
-export interface ShotState { strokes: number; par: number; stats?: MatchStats | null; holeGp?: number; ability?: Stat5 | null }
+export interface ShotState { strokes: number; par: number; stats?: MatchStats | null; holeGp?: number; ability?: Stat5 | null; kind?: MatchKind }
 
 export function clubFor(id: string, puttRange: number): ClubDef | null {
   const c = CLUBS.find(x => x.id === id);
@@ -62,12 +63,13 @@ export function validateInput(inp: ShotInput): string | null {
   if (!Number.isFinite(sx) || !Number.isFinite(sy) || Math.hypot(sx, sy) > 1.0001) return '擊球點不合法';
   if (inp.cmd !== undefined && (!Array.isArray(inp.cmd) || inp.cmd.length > 4 || !inp.cmd.every(a => ARROWS.has(a)))) return '方向指令不合法';
   if (inp.skillId != null && !SKILLS.some(k => k.id === inp.skillId)) return '球技不存在';
+  if (inp.easy !== undefined && typeof inp.easy !== 'boolean') return '輕鬆模式旗標不合法';
   return null;
 }
 
 /**
  * 由目前球位與玩家操作算出正式結果（含擊球點旋轉、地形、旋轉球／高階球技判定與技巧獎金）。
- * 線上對戰：伺服器只採用玩家的操作，球技成立與否、獎金金額都在這裡判定；道具與輕鬆模式輔助不使用（房間共同規則）。
+ * 線上對戰：伺服器只採用玩家的操作，球技成立與否、獎金金額都在這裡判定；道具不使用；輕鬆模式依比賽規則（自由對戰可用、錦標賽不可用）。
  */
 export function resolveShot(hole: Hole, charId: string, pos: V3, inp: ShotInput, wind: { dir: number; speed: number }, st?: ShotState): ShotOutcome {
   const club = clubFor(inp.clubId, inp.puttRange)!;
@@ -86,8 +88,13 @@ export function resolveShot(hole: Hole, charId: string, pos: V3, inp: ShotInput,
   let skill = null as (typeof SKILLS)[number] | null;
   const req = inp.skillId ? SKILLS.find(k => k.id === inp.skillId) || null : null;
   const cmd = Array.isArray(inp.cmd) ? inp.cmd : [];
-  if (req && !putt && cmd.length === req.cmd.length && cmd.every((c, i) => c === req.cmd[i]) && inp.power >= 80 && stats.energy >= req.cost) skill = req;
-  const plan = planShot({ pos, heading: inp.heading, club, ch, lie, power: inp.power, accOffset: inp.accPos - BAR.center, zones, skill, windFeather: false, li, spin: pt, spinCmd: req ? undefined : cmd, tal });
+  const rule = MATCH_RULES[st?.kind ?? 'free'];
+  if (req && rule.skills && !putt && cmd.length === req.cmd.length && cmd.every((c, i) => c === req.cmd[i]) && inp.power >= 80 && stats.energy >= req.cost) skill = req;
+  // 輕鬆模式（與本機規則相同）：球技在 GREAT 以內視為 PERFECT、旋轉球要求降為 GOOD；錦標賽一律不採用
+  const easy = !!inp.easy && rule.easy;
+  const off = inp.accPos - BAR.center;
+  const accOffset = easy && skill && Math.abs(off) <= zones.great ? Math.sign(off) * Math.min(Math.abs(off), zones.perfect) : off;
+  const plan = planShot({ pos, heading: inp.heading, club, ch, lie, power: inp.power, accOffset, zones, skill, windFeather: false, li, spin: pt, spinCmd: req ? undefined : cmd, easy, tal });
   const w: [number, number] = [Math.sin(wind.dir) * wind.speed, Math.cos(wind.dir) * wind.speed];
   const res = simulate({ pos: [...pos] as V3, vel: plan.vel, spin: plan.spin, wind: w, fx: plan.fx, terrain: hole });
   let final: V3 = [...res.final] as V3, penalty = 0;

@@ -19,3 +19,4 @@ Thumbs.db
 .idea/
 *.log
 npm-debug.log*
+__pycache__/

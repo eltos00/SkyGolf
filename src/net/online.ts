@@ -6,6 +6,7 @@ import { ensureSession, sb } from './sb';
 import { local } from './local';
 import { services } from './services';
 import type { ShotInput } from '../game/rules';
+import type { ChargeEvent } from '../game/charge';
 
 export interface Member { user_id: string; seat: number; nickname: string; char_id: string; ready: boolean }
 export interface MatchRow { id: string; status: string; version: number; turn_user: string | null; turn_id: string | null; par: number; wind: { dir: number; speed: number }; tee: number[]; cup: { x: number; y: number; z: number }; course_id: string; hole_idx: number }
@@ -24,6 +25,8 @@ export class OnlineRoom {
   onEvent: (e: MatchEvent) => void = () => {};
   onSnapshot: (s: Snapshot) => void = () => {};
   onConn: (s: ConnState) => void = () => {};
+  /** 第八批：球技聚氣事件（Realtime Broadcast，沿用同一個房間 Channel；只在狀態改變時送出） */
+  onCharge: (e: ChargeEvent) => void = () => {};
 
   static async enter(kind: 'create' | 'join', args: { code?: string; nickname: string; charId: string; isPublic?: boolean }): Promise<{ room?: OnlineRoom; error?: ApiErr }> {
     const s = await ensureSession().catch(e => ({ error: e }));
@@ -71,9 +74,11 @@ export class OnlineRoom {
     this.setConn(this.retry ? 'reconnecting' : 'connecting');
     this.ch = c.channel(`sg-room-${this.roomId}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'sg_match_events', filter: `room_id=eq.${this.roomId}` }, (p) => this.ingest(p.new as MatchEvent))
+      .on('broadcast', { event: 'charge' }, (m) => this.onCharge(m.payload as ChargeEvent))
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
           this.retry = 0; this.setConn('online');
+          this.requestChargeSync();                                     // 重新連線：向對手要一次目前的聚氣狀態
           await this.catchUp();                                         // 補齊訂閱前／斷線期間遺漏的事件
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
           if (!this.closed) this.scheduleRetry();
@@ -110,6 +115,18 @@ export class OnlineRoom {
     const r = await call<Snapshot>('sg-match', { action: 'snapshot', roomId: this.roomId });
     if (r.ok) this.apply(r.data);
     return r;
+  }
+
+  /** 送出聚氣事件（不保證送達；聚氣只是表演，正式擊球一律以伺服器事件為準） */
+  sendCharge(e: ChargeEvent) {
+    if (!this.ch || this.state !== 'online') return;
+    void this.ch.send({ type: 'broadcast', event: 'charge', payload: e }).catch(() => {});
+  }
+  private syncReqAt = 0;
+  requestChargeSync() {
+    const now = Date.now(); if (now - this.syncReqAt < 2000) return;   // 防止重連抖動時連續送出
+    this.syncReqAt = now;
+    this.sendCharge({ type: 'SKILL_CHARGE_SYNC_REQ', uid: this.uid, charId: '', skillId: null, turnId: this.snap?.match?.turn_id ?? null, seq: now, at: now });
   }
 
   // ---------- 房間操作 ----------

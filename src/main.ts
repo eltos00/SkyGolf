@@ -1,3 +1,4 @@
+import { loadChargeDef } from './game/charge_load';
 import './fonts.css';
 import './style.css';
 import { initSaves, writeSave, flushSave, store, resetGuestSlot, SaveData, expToNext, titleFor, defaultSave } from './save';
@@ -118,8 +119,18 @@ function relayoutAdaptive(st: HTMLElement) {
 function layoutStage(st: HTMLElement, v: Variant) {
   const vw = innerWidth, vh = innerHeight;
   if (v.clean) { st.style.width = vw + 'px'; st.style.height = vh + 'px'; (st as any)._v = v; st.classList.add('adaptive'); relayoutAdaptive(st); return; }
+  // 一般畫面（按鈕畫在底圖上）：盡量滿版（cover），但保證所有按鈕都在螢幕內；
+  // 只有在按鈕分布太廣、滿版會切到按鈕時，才縮小並以模糊背景補邊
   const sc = Math.min(vw / v.w, vh / v.h), sv = Math.max(vw / v.w, vh / v.h);
-  const s = sv / sc <= 1.035 ? sv : sc; // 差距小於 3.5% 直接滿版（裁切極少）
+  const rs = Object.values(v.spots), m = 12;
+  const x0 = Math.max(0, Math.min(...rs.map(r => r[0])) - m), y0 = Math.max(0, Math.min(...rs.map(r => r[1])) - m);
+  const x1 = Math.min(v.w, Math.max(...rs.map(r => r[0] + r[2])) + m), y1 = Math.min(v.h, Math.max(...rs.map(r => r[1] + r[3])) + m);
+  const s = Math.max(sc, Math.min(sv, vw / (x1 - x0), vh / (y1 - y0)));
+  let left = (vw - v.w * s) / 2, top = (vh - v.h * s) / 2;
+  if (left + x0 * s < 0) left = -x0 * s; if (left + x1 * s > vw) left = vw - x1 * s;
+  if (top + y0 * s < 0) top = -y0 * s; if (top + y1 * s > vh) top = vh - y1 * s;
+  if (v.w * s <= vw) left = (vw - v.w * s) / 2; if (v.h * s <= vh) top = (vh - v.h * s) / 2;
+  st.style.position = 'absolute'; st.style.left = left + 'px'; st.style.top = top + 'px';
   st.style.width = v.w * s + 'px'; st.style.height = v.h * s + 'px';
 }
 function screenStage(name: string, spots: Spot[]) {
@@ -482,6 +493,10 @@ async function startHole(practice = false, vs?: VersusConfig, online?: OnlineRoo
   const netAtlases: Record<string, AtlasDef> = {};
   if (online) for (const p of online.snap!.players || []) if (p.user_id !== online.uid && !netAtlases[p.char_id]) netAtlases[p.char_id] = await (await fetch(charById(p.char_id).anim)).json();
   await assets.preload([atlasCache!.atlas, ...(cpuAtlas ? [cpuAtlas.atlas] : []), ...Object.values(netAtlases).map(a => a.atlas)], 'hole');
+  // 第八批：球技聚氣圖集——同樣只載入本場出戰角色（不解碼全部 12 名）；載入失敗的角色照常揮桿
+  const withCharge: [AtlasDef, string][] = [[atlasCache!, ch.anim], ...(cpuAtlas && vs ? [[cpuAtlas, charById(vs.cpuId).anim] as [AtlasDef, string]] : []),
+    ...Object.entries(netAtlases).map(([id, a]) => [a, charById(id).anim] as [AtlasDef, string])];
+  await Promise.all(withCharge.map(async ([a, anim]) => { const cd = await loadChargeDef(anim); if (cd) a.charge = cd; else delete a.charge; }));
   await new Promise(r => setTimeout(r, 30));
   app.innerHTML = '';
   const canvas = el('canvas', 'game-canvas', app) as HTMLCanvasElement;

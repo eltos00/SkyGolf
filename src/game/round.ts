@@ -10,10 +10,13 @@ import { CourseView, QUALITY, SUN_DIR } from './scene';
 import { simulate, SimResult, V3, R } from './physics';
 import { ShotMeter, zonesFor, planShot, BAR, Grade, Zones, type TalentCtx, lieInfo, spinStrength, spinLabel, spinShotFor, clampSpin, SPIN_CENTER, type SpinPoint, type LieInfo } from './shot';
 import { evalShotBonus, accumulate, curvedAround, luckyValue, newStats, normStats, compareSides, type BonusEvent, type MatchStats, type BonusCtx } from './bonus';
-import { SPIN, GP, ONLINE_RULE, SPIN_SHOTS, type SpinShotDef } from '../data/balance';
+import { SPIN, GP, ONLINE_RULE, SPIN_SHOTS, MATCH_RULES, type SpinShotDef, type MatchKind } from '../data/balance';
 import { practiceShotExp, applyMatchExp, EXP, type ShotRecord, type MatchExp } from '../data/progression';
 import { abilityMul, effStats, autoAlloc, CPU_LEVEL as CPU_PROG_LEVEL, TALENTS, TALENT_RULE } from '../data/progression';
 import { FxSprites } from './fx';
+import { ChargeGlow } from './charge_fx';
+import { acceptChargeEvent, type ChargeEvent, type ChargeEventType } from './charge';
+import { loadChargeDef } from './charge_load';
 import { SpriteActor, AtlasDef, SimpleBillboard } from './sprite';
 import { CLUBS, CHARACTERS, charById, charWithStats, SKILLS, SkillDef, Arrow, ARROW_GLYPH, ClubDef, ITEMS, YD, type CharDef } from '../data/gameData';
 import { Hud, ART6 } from '../ui/hud';
@@ -66,6 +69,13 @@ export class Round {
   meter = new ShotMeter();
   zones!: Zones; lie: Mat = Mat.TEE;
   armed: SkillDef | null = null; cmd: Arrow[] = [];
+  // ---------- 第八批：球技聚氣 ----------
+  glow!: ChargeGlow;
+  /** 線上對手的聚氣狀態（只由事件改變，不連續傳送） */
+  private remoteCharge: { uid: string; skillId: string | null } | null = null;
+  private chargeLastSeq = new Map<string, number>();
+  /** 事件序號：以時間起算，重新整理頁面後仍然遞增 */
+  private chargeSeq = Date.now();
   itemOn = { acc: false, feather: false };
   camYawOff = 0; camPitch = 0; camDist = 0; lookMode = false; camMode: 'normal' | 'low' | 'top' | 'free' = 'normal';
   freeF = new Vector3(); freeYaw = 0; freeDist = 70; freePitch = 0.75;
@@ -201,6 +211,7 @@ export class Round {
     void this.loadBackActor();
     this.caddie = new SimpleBillboard(sc, 'art/caddie/coco.webp', 0.72, 320 / 400, 4);
     this.fx = new FxSprites(sc);
+    this.glow = new ChargeGlow(sc);
     const ball = this.ball = MeshBuilder.CreateSphere('ball', { diameter: 1, segments: 16 }, sc);
     const bm = new StandardMaterial('ballMat', sc); bm.diffuseColor = new Color3(1, 1, 1); bm.emissiveColor = new Color3(0.35, 0.35, 0.38); bm.specularColor = new Color3(0.6, 0.6, 0.6);
     ball.material = bm; ball.isPickable = false;
@@ -276,13 +287,14 @@ export class Round {
     this.meter.phase = 0;
     this.hud.setLock(null); this.hud.setCursor(0, false); this.hud.setStep(-1);
     this.actor.play(this.idleAnim()); this.actor.setVisible(true);
+    if (this.actor.charge?.anim.committed) this.actor.charge.anim.shotStage('IDLE');   // 收桿完成 → 待機
     this.cmd = []; this.cmdFail = false;
     // 擊球點（V4.0）：玩家選定後一直記憶（跨桿、跨洞、跨場，存於存檔），直到玩家自己改變；
     // 推桿不使用擊球點（本桿視為中央，但不覆蓋記憶）；電腦與對手回合使用中央
     this.spin = this.ownTurn && this.club.type !== 'putter' ? clampSpin(this.save.spin || { x: 0, y: 0 }) : { x: 0, y: 0 };
     this.hud.closeSpinPanel(); this.hud.setShotSpin(this.spin.x, this.spin.y, this.spinR);
     this.easyPlan = null; this.skillChoice = undefined;
-    if (this.easy) this.computeEasy();
+    if (this.easy && this.ownTurn) this.computeEasy();
     this.updateZones();
     this.refreshHud();
     this.previewDirty = true;
@@ -374,9 +386,9 @@ export class Round {
     this.prevPos = [...this.ballPos];
     // 揮桿動畫 → 接觸事件才發球
     const anim = this.club.type === 'putter' ? 'putt' : 'swing';
-    this.actor.play(anim, (e) => {
-      if (e === 'contact') this.launch(res, plan.grade, usedSkill, plan.spinShot);
-    });
+    const onEv = (e: string) => { if (e === 'contact') this.launch(res, plan.grade, usedSkill, plan.spinShot); };
+    // 已聚氣：從上桿頂點接續下桿；否則照常完整揮桿
+    if (this.actor.commitCharge(anim, onEv)) this.onChargeCommit(); else this.actor.play(anim, onEv);
   }
 
   private launch(res: SimResult, grade: Grade, skill: SkillDef | null, spinShot: SpinShotDef | null = null) {
@@ -578,9 +590,13 @@ export class Round {
 
 
   /** 線上對戰使用房間共同規則（標準模式），不套用本機輕鬆模式 */
-  get easy() { return !this.net && !!this.save.settings.easy; }
+  /** 比賽種類：目前只有自由對戰／單人／電腦；錦標賽開放後由比賽設定帶入 */
+  tournament = false;
+  get matchKind(): MatchKind { return this.tournament ? 'tournament' : 'free'; }
+  /** 輕鬆模式：單人、對戰電腦、線上多人都可自由開啟；錦標賽不可使用（球技仍可使用） */
+  get easy() { return !!this.save.settings.easy && MATCH_RULES[this.matchKind].easy; }
   toggleEasy() {
-    if (this.net) { this.hud.toast('線上對戰使用房間共同規則（標準模式），無法切換輕鬆模式', 2200); return; }
+    if (!MATCH_RULES[this.matchKind].easy) { this.hud.toast('錦標賽不可使用輕鬆模式（可以使用球技）', 2200); return; }
     this.save.settings.easy = !this.save.settings.easy; writeSave(this.save);
     this.hud.setEasy(this.easy);
     this.hud.toast(this.easy ? '輕鬆模式：自動瞄準、建議力量、自動球技' : '已關閉輕鬆模式', 1600);
@@ -631,7 +647,7 @@ export class Round {
     // 自動球技
     let skill: SkillDef | null = this.skillChoice !== undefined ? this.skillChoice : null;
     const wind: [number, number] = [Math.sin(this.wind.dir) * this.wind.speed, Math.cos(this.wind.dir) * this.wind.speed];
-    if (!putt && this.skillChoice === undefined && this.save.energy >= 100) {
+    if (!putt && this.skillChoice === undefined && this.energyNow >= 100) {
       const hd = Math.atan2(target[0] - b[0], target[1] - b[2]);
       const head = -(wind[0] * Math.sin(hd) + wind[1] * Math.cos(hd));
       const pick = (id: string) => SKILLS.find(s => s.id === id) || null;
@@ -683,6 +699,7 @@ export class Round {
     if (s === 'aim' && this.isCpu) this.updateCpu(dt);
     if (this.net && s === 'aim') this.netProcess();
     if (s === 'swing' || s === 'aim' || s === 'bar' || s === 'flight' || s === 'wait') this.actor.update(dt * 1000);
+    this.updateCharge(dt);
     this.fx.update(dt);
     if (s === 'flight' && this.play) this.updateFlight(dt);
     if (s === 'wait') { this.waitT -= dt; if (this.waitT <= 0 && this.waitNext) { const f = this.waitNext; this.waitNext = null; f(); } }
@@ -1090,6 +1107,9 @@ export class Round {
     await new Promise<void>(res => { const im = new Image(); im.onload = im.onerror = () => res(); im.src = def.atlas; });   // 先下載完成才替換，避免揮桿期間載入
     if (this.state !== 'aim') return;
     this.actorFront.dispose(); this.actorBack?.dispose(); this.actorBack = null; this.backOn = false; this.backWanted = false; this.backHold = 0;
+    this.glow.update(0, 'IDLE', 0, null, true, 0);
+    const cd = await loadChargeDef(c.anim);   // 換角色：只載入新角色的聚氣圖集
+    if (cd) def.charge = cd;
     this.actor = this.actorFront = new SpriteActor(this.scene, def);
     this.actor.play(this.idleAnim());
     this.save.charId = c.id;
@@ -1121,7 +1141,7 @@ export class Round {
     this.backWanted = this.camMode !== 'top' && side > th;
     const back = this.actorBack;
     if (!back) return;
-    if (this.state === 'aim' && this.backWanted !== this.backOn) {
+    if (this.state === 'aim' && this.backWanted !== this.backOn && !this.actorFront.charge?.anim.showing && !this.actor.charge?.anim.showing) {
       const now = performance.now(); if (!this.backHold) this.backHold = now;
       if (now - this.backHold > 150) {
         this.backOn = this.backWanted; this.backHold = 0;
@@ -1158,12 +1178,14 @@ export class Round {
   }
   private loadSide(i: number) {
     const cur = this.sides[this.turn];
-    cur.actorFront.setVisible(false); cur.actorBack?.setVisible(false);
+    cur.actorFront.resetCharge(); cur.actorFront.setVisible(false); cur.actorBack?.setVisible(false);
+    this.remoteCharge = null; this.glow?.update(0, 'IDLE', 0, null, true, 0);   // 換回合：不殘留聚氣與特效
     this.turn = i;
     const sd = this.sides[i];
     this.ballPos = [...sd.ballPos]; this.prevPos = [...sd.prevPos]; this.strokes = sd.strokes;
     this.perfects = sd.perfects; this.longest = sd.longest; this.skillUsed = sd.skillUsed; this.stats = sd.stats;
     this.actorFront = sd.actorFront; this.actorBack = sd.actorBack; this.actor = sd.actorFront;
+    this.actor.resetCharge();
     this.backOn = false; this.backWanted = false; this.backHold = 0;
     this.actor.setVisible(true);
     this.itemOn = { acc: false, feather: false }; this.armed = null; this.cmd = []; this.cmdFail = false; this.skillChoice = undefined;
@@ -1227,6 +1249,65 @@ export class Round {
   }
   // ---------- 線上對戰 ----------
   /** 由 main 在進場後呼叫：依伺服器快照建立雙方（自己＋遠端對手），之後的回合與結果全部跟隨伺服器 */
+  // ---------- 第八批：球技聚氣 ----------
+  /** 目前出手者是否應該處於聚氣（每幀判斷；只在狀態改變時才觸發動畫與事件） */
+  private chargeDesired(): boolean {
+    const s = this.state;
+    if (s !== 'aim' && s !== 'bar') return false;
+    if (this.club.type === 'putter' || this.backOn) return false;
+    if (this.isCpu || this.netWaitFinish) return false;            // 電腦不使用特殊球技
+    if (this.isRemote) return !!this.remoteCharge && this.remoteCharge.uid === this.sides[this.turn].uid;
+    return !!this.armed && this.energyNow >= this.armed.cost;
+  }
+  private updateCharge(dt: number) {
+    const a = this.actor, c = a.charge;
+    if (c) {
+      const want = this.chargeDesired(), ph = c.anim.phase;
+      if (want && (ph === 'IDLE' || ph === 'CANCELLING')) { if (c.anim.start()) this.onChargeChange(true); }
+      else if (!want && (ph === 'CHARGING' || ph === 'CHARGED_HOLD')) { if (c.anim.cancel()) this.onChargeChange(false); }
+      a.syncCharge(dt * 1000);
+      if (c.anim.phase === 'IMPACT' && a.animName === 'swing' && a.idx >= 6) c.anim.shotStage('FOLLOW_THROUGH');
+      if (c.anim.phase === 'CHARGING' || c.anim.phase === 'CANCELLING') this.perf.poke(400);
+    }
+    this.glow.low = this.perf.effective === 'saver';
+    this.glow.update(dt, c?.anim.phase ?? 'IDLE', c?.anim.progress ?? 0, a.clubAnchorWorld(), c?.def.embeddedFx ?? true, a.h * 0.09);
+  }
+  /** 指定／取消球技（等同在球技選單點選；給輔助功能與自動測試使用） */
+  armSkill(id: string | null) {
+    if (this.state !== 'aim' || this.locked) return false;
+    if (!id) { this.armed = null; this.skillChoice = null; this.cmd = []; this.renderCmd(); return true; }
+    const s = SKILLS.find(k => k.id === id); if (!s || s.cost > this.energyNow) return false;
+    this.armed = s; this.cmd = []; this.skillChoice = s; this.renderCmd(); return true;
+  }
+  private chargeSkill() { return this.isRemote ? SKILLS.find(k => k.id === this.remoteCharge?.skillId) || null : this.armed; }
+  private onChargeChange(start: boolean) {
+    if (start) { this.glow.setColor(this.chargeSkill()?.color || '#9fe6ff'); A.sfxUi('open'); this.haptic(8); }
+    else A.sfxUi('back');
+    this.sendCharge(start ? 'SKILL_CHARGE_START' : 'SKILL_CHARGE_CANCEL');
+  }
+  private onChargeCommit() { this.glow.burst(); this.sendCharge('SKILL_SHOT_COMMIT'); }
+  /** 線上：只在狀態改變時送出一次事件（角色、球技、回合、序號、時間） */
+  private sendCharge(type: ChargeEventType) {
+    const room = this.net; if (!room || !this.ownTurn) return;
+    const m = room.snap?.match;
+    room.sendCharge({ type, uid: room.uid, charId: this.ch.id, skillId: this.armed?.id ?? null, turnId: m?.turn_id ?? null, seq: ++this.chargeSeq, at: Date.now() });
+  }
+  private onNetCharge(e: ChargeEvent) {
+    const room = this.net; if (!room || this.disposed) return;
+    if (e.type === 'SKILL_CHARGE_SYNC_REQ') {
+      // 對手重新連線：若自己正在聚氣／保持，補送一次目前狀態
+      const ph = this.actor.charge?.anim.phase;
+      if (this.ownTurn && (ph === 'CHARGING' || ph === 'CHARGED_HOLD')) this.sendCharge('SKILL_CHARGE_START');
+      return;
+    }
+    if (e.uid === room.uid) return;
+    const m = room.snap?.match;
+    if (!acceptChargeEvent(e, { turnId: m?.turn_id ?? null, turnUser: m?.turn_user ?? null, lastSeq: this.chargeLastSeq.get(e.uid) ?? -1 })) return;
+    this.chargeLastSeq.set(e.uid, e.seq);
+    if (e.type === 'SKILL_CHARGE_START') this.remoteCharge = { uid: e.uid, skillId: e.skillId };
+    else if (e.type === 'SKILL_CHARGE_CANCEL') this.remoteCharge = null;
+    // SKILL_SHOT_COMMIT：維持保持姿勢，等伺服器的正式擊球事件到達時才接續下桿（球只依權威結果飛行）
+  }
   setupOnline(room: OnlineRoom, atlases: Record<string, AtlasDef>) {
     const snap = room.snap!, m = snap.match!;
     this.net = room;
@@ -1250,13 +1331,14 @@ export class Round {
     const ob = this.otherBall = this.ball.clone('ball2');
     const mat = new StandardMaterial('ball2Mat', this.scene); mat.diffuseColor = Color3.FromHexString('#cfe6ff'); mat.emissiveColor = new Color3(0.3, 0.36, 0.45); ob.material = mat; ob.isVisible = false;
     room.onEvent = (e) => this.netQueue.push(e);
+    room.onCharge = (e) => this.onNetCharge(e);
     room.onSnapshot = () => { this.netNeedsResync = true; };
     room.onConn = (st) => {
       const txt: Record<string, string> = { online: '已連線', connecting: '連線中…', reconnecting: '連線中斷，重新連線中…', offline: '網路已離線（恢復後自動同步）' };
       this.hud.toast(txt[st] || st, st === 'online' ? 1200 : 4000);
     };
-    this.hud.toast(`線上對戰：房間 ${snap.room.code}（房間共同規則：標準模式）`, 2400);
-    this.hud.setEasy(false);
+    this.hud.toast(`線上對戰：房間 ${snap.room.code}（自由對戰：可自由開啟輕鬆模式）`, 2400);
+    this.hud.setEasy(this.easy);
     this.clubIdx = this.recommendClub(); this.heading = this.autoHeading(); this.resetCamera(true);
     this.enterAim(); this.refreshHud();
   }
@@ -1271,7 +1353,7 @@ export class Round {
     const room = this.net!;
     // 只送出玩家的操作（擊球點、方向指令、球技 ID）；球技是否成立、獎金金額一律由伺服器判定
     const input: ShotInput = { clubId: this.club.id, heading: this.heading, power: this.meter.power, accPos: this.meter.accPos, puttRange: this.puttRange,
-      spinX: Math.round(this.spin.x * 1000) / 1000, spinY: Math.round(this.spin.y * 1000) / 1000, cmd: [...this.cmd], skillId: this.armed?.id ?? null };
+      spinX: Math.round(this.spin.x * 1000) / 1000, spinY: Math.round(this.spin.y * 1000) / 1000, cmd: [...this.cmd], skillId: this.armed?.id ?? null, easy: this.easy };
     this.hud.cmdBox.innerHTML = '<div class="tip">送出擊球中…</div>';
     this.after(45, () => this.netResync(true));                     // 保險：長時間沒有回應就重新同步
     room.shoot(input).then(r => {
@@ -1308,7 +1390,9 @@ export class Round {
     this.shotBonus = { events: o.bonus || [], gp: o.gpAdded || 0, stats: stAfter, early: 0, startDist, isPutt: this.club.type === 'putter', strokesAfter: ev.strokes };
     const sk = o.skill ? SKILLS.find(k => k.id === o.skill) || null : null;
     const ss = o.spinShot ? SPIN_SHOTS.find(k => k.id === o.spinShot) || null : null;
-    this.actor.play(anim, (e) => { if (e === 'contact') this.launch(res, o.grade as Grade, sk, ss); });
+    const onEv = (e: string) => { if (e === 'contact') this.launch(res, o.grade as Grade, sk, ss); };
+    if (this.actor.commitCharge(anim, onEv)) this.onChargeCommit(); else this.actor.play(anim, onEv);
+    if (ev.user_id !== room.uid) this.remoteCharge = null;
   }
   /** 套用伺服器結果到該球員（下一桿前） */
   private netApplyPending() {
@@ -1338,6 +1422,9 @@ export class Round {
       }
       if (snap.match.status !== 'active' && snap.result) { this.finishOnline({ winner: snap.result.winner, players: snap.result.summary.players, reason: snap.result.summary.reason, decided: snap.result.summary.decided }); return; }
       const i = this.netTurnIdx();
+      // 斷線重連／權威快照：聚氣不屬於權威資料 → 對手聚氣歸零，再向對手要一次目前狀態（事件式，不輪詢）
+      this.remoteCharge = null; for (const sd of this.sides) if (sd.remote) sd.actorFront.resetCharge();
+      room.requestChargeSync();
       this.stash();
       if (i !== this.turn) this.loadSide(i);
       const sd = this.sides[this.turn]; this.ballPos = [...sd.ballPos]; this.strokes = sd.strokes; this.stats = sd.stats;
@@ -1621,6 +1708,7 @@ export class Round {
     this.disposers.forEach(d => d()); this.disposers = [];
     for (const sd of this.sides) if (sd.actorFront !== this.actorFront) { sd.actorFront.dispose(); sd.actorBack?.dispose(); }
     this.perfPanel?.close(); this.perfPanel = null;
+    this.glow?.dispose();
     this.perf.dispose();
     this.engine.stopRenderLoop();
     // 主動釋放 WebGL Context：避免反覆進出球場時舊 Context 等待 GC 才回收（手機 Context 數量有上限）

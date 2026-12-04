@@ -9,6 +9,7 @@ export { HemisphericLight } from '@babylonjs/core/Lights/hemisphericLight';
 export { DirectionalLight } from '@babylonjs/core/Lights/directionalLight';
 export { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder';
 export { Mesh } from '@babylonjs/core/Meshes/mesh';
+export { InstancedMesh } from '@babylonjs/core/Meshes/instancedMesh';
 export { VertexData } from '@babylonjs/core/Meshes/mesh.vertexData';
 export { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial';
 export { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTexture';

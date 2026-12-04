@@ -1,0 +1,118 @@
+{
+ "frame": [
+  526,
+  464
+ ],
+ "pad": [
+  60,
+  8
+ ],
+ "sena": {
+  "gifKB": 290.3,
+  "webpKB": 205.8,
+  "scale": 1.02,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1040
+ },
+ "haneu": {
+  "gifKB": 332.6,
+  "webpKB": 215.6,
+  "scale": 0.986,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 800,
+  "gifMs": 800
+ },
+ "ruri": {
+  "gifKB": 285.5,
+  "webpKB": 205.7,
+  "scale": 0.995,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 800,
+  "gifMs": 800
+ },
+ "yukine": {
+  "gifKB": 315.7,
+  "webpKB": 218.2,
+  "scale": 1.007,
+  "teeRemoved": 1,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1200
+ },
+ "alice": {
+  "gifKB": 344.4,
+  "webpKB": 202.8,
+  "scale": 0.993,
+  "teeRemoved": 1,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1040
+ },
+ "shalin": {
+  "gifKB": 297.1,
+  "webpKB": 209.8,
+  "scale": 1.029,
+  "teeRemoved": 1,
+  "clipPx": 0,
+  "ms": 960,
+  "gifMs": 960
+ },
+ "shota": {
+  "gifKB": 283.1,
+  "webpKB": 206.4,
+  "scale": 1.073,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1040
+ },
+ "kain": {
+  "gifKB": 250.4,
+  "webpKB": 154.7,
+  "scale": 0.99,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1200
+ },
+ "futo": {
+  "gifKB": 278.4,
+  "webpKB": 174.2,
+  "scale": 0.99,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1200
+ },
+ "leon": {
+  "gifKB": 330.3,
+  "webpKB": 164.2,
+  "scale": 0.881,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1440
+ },
+ "leo": {
+  "gifKB": 298.9,
+  "webpKB": 192.5,
+  "scale": 1.025,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1200
+ },
+ "soma": {
+  "gifKB": 247.0,
+  "webpKB": 161.3,
+  "scale": 1.042,
+  "teeRemoved": 0,
+  "clipPx": 0,
+  "ms": 1000,
+  "gifMs": 1040
+ }
+}
