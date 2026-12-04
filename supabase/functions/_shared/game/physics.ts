@@ -21,6 +21,8 @@ const norm = (a: V3): V3 => { const l = len(a) || 1; return [a[0] / l, a[1] / l,
 
 export interface SimFx {
   windScale?: number; dive?: boolean; waterSkip?: boolean;
+  crossWind?: number; heading?: number;   // 側風倍率（垂直擊球方向的風分量），風斗天賦
+  rollMul?: number;                        // 地面滾動距離倍率（滾動阻力 ÷ rollMul），翔太天賦
 }
 export interface SimInput {
   pos: V3; vel: V3; spin: V3; wind: [number, number]; fx?: SimFx;
@@ -48,6 +50,12 @@ export function simulate(inp: SimInput): SimResult {
   const fx = inp.fx || {};
   const windScale = fx.windScale ?? 1;
   const wind: V3 = [inp.wind[0] * windScale, 0, inp.wind[1] * windScale];
+  if (fx.crossWind !== undefined && fx.heading !== undefined) {
+    // 側風分量（垂直擊球方向）乘上倍率，順逆風分量不變
+    const dx = Math.sin(fx.heading), dz = Math.cos(fx.heading), al = wind[0] * dx + wind[2] * dz;
+    wind[0] = al * dx + (wind[0] - al * dx) * fx.crossWind; wind[2] = al * dz + (wind[2] - al * dz) * fx.crossWind;
+  }
+  const rollMul = fx.rollMul ?? 1;
   const out: number[] = [p[0], p[1], p[2]];
   const events: SimEvent[] = [];
   let state: 'air' | 'roll' = 'air';
@@ -196,7 +204,7 @@ export function simulate(inp: SimInput): SimResult {
         const gt = sub3([0, -G, 0], mul(n, -G * n[1]));
         let a = mul(gt, 5 / 7);
         const sp = len(v);
-        const fr = mp.roll * G * n[1];
+        const fr = mp.roll * G * n[1] / rollMul;
         if (sp > 1e-3) a = add(a, mul(v, -fr / sp));
         const vNew = add(v, mul(a, dt));
         const v0 = v;

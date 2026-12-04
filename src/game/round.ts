@@ -8,19 +8,23 @@ import {
 import { Hole, Mat, MAT_NAME, CourseData } from './course';
 import { CourseView, QUALITY, SUN_DIR } from './scene';
 import { simulate, SimResult, V3, R } from './physics';
-import { ShotMeter, zonesFor, planShot, BAR, Grade, Zones, lieInfo, spinStrength, spinLabel, spinShotFor, clampSpin, SPIN_CENTER, type SpinPoint, type LieInfo } from './shot';
+import { ShotMeter, zonesFor, planShot, BAR, Grade, Zones, type TalentCtx, lieInfo, spinStrength, spinLabel, spinShotFor, clampSpin, SPIN_CENTER, type SpinPoint, type LieInfo } from './shot';
 import { evalShotBonus, accumulate, curvedAround, luckyValue, newStats, normStats, compareSides, type BonusEvent, type MatchStats, type BonusCtx } from './bonus';
 import { SPIN, GP, ONLINE_RULE, SPIN_SHOTS, type SpinShotDef } from '../data/balance';
+import { practiceShotExp, applyMatchExp, EXP, type ShotRecord, type MatchExp } from '../data/progression';
+import { abilityMul, effStats, autoAlloc, CPU_LEVEL as CPU_PROG_LEVEL, TALENTS, TALENT_RULE } from '../data/progression';
 import { FxSprites } from './fx';
 import { SpriteActor, AtlasDef, SimpleBillboard } from './sprite';
-import { CLUBS, CHARACTERS, charById, SKILLS, SkillDef, Arrow, ARROW_GLYPH, ClubDef, ITEMS, YD, type CharDef } from '../data/gameData';
+import { CLUBS, CHARACTERS, charById, charWithStats, SKILLS, SkillDef, Arrow, ARROW_GLYPH, ClubDef, ITEMS, YD, type CharDef } from '../data/gameData';
 import { Hud, ART6 } from '../ui/hud';
 import { SaveData, writeSave } from '../save';
 import * as A from '../audio';
 import type { OnlineRoom, MatchEvent, Snapshot } from '../net/online';
 import type { ShotInput } from './rules';
 
-export interface HoleResult { strokes: number; par: number; name: string; perfects: number; longest: number; skillUsed: number; holeInOne: boolean; versus?: VersusResult; stats: MatchStats; charId: string }
+export interface HoleResult { strokes: number; par: number; name: string; perfects: number; longest: number; skillUsed: number; holeInOne: boolean; versus?: VersusResult; stats: MatchStats; charId: string;
+  shotLog: ShotRecord[];    // 玩家每一桿實際出戰角色與正式技巧事件（本機經驗計算用；線上由伺服器計算）
+  holed: boolean }
 // ---------- 對戰電腦 ----------
 export type CpuLevel = 'easy' | 'normal' | 'hard';
 export interface VersusConfig { cpuId: string; level: CpuLevel }
@@ -73,12 +77,16 @@ export class Round {
   perfects = 0; longest = 0; skillUsed = 0;
   puttRange = 30;
   // ---------- V3.9 進階擊球 ----------
-  spin: SpinPoint = { x: 0, y: 0 };               // 擊球點（每一桿重新置中）
+  spin: SpinPoint = { x: 0, y: 0 };               // 擊球點（本機玩家的選擇記憶於 save.spin）
   cmdFail = false;                                 // 方向指令輸入錯誤：取消本次特殊球資格，仍可普通擊球
   stats: MatchStats = newStats();                  // 目前出手者的本場技巧獎金與統計
   private shotBonus: { events: BonusEvent[]; gp: number; stats: MatchStats; early: number; startDist: number; isPutt: boolean; strokesAfter: number } | null = null;
   private lucky: { kind: 'putt' | 'chip'; cap: number; showR: number; val: number; on: boolean } | null = null;
-  private spinKey = '';
+  private spinSaveT = 0;
+  /** 本機玩家自己的回合（非電腦、非線上對手） */
+  get ownTurn() { return !this.isCpu && !this.isRemote; }
+  shotLog: ShotRecord[] = [];                      // 玩家（本機、非電腦）每一桿的角色與技巧事件
+  private lastPractice: { club: string; power: number; heading: number; t: number } | null = null;
   private keys = new Set<string>();
   private headHold = 0; private headHoldT = 0;
   private previewDirty = true; private previewT = 0; private landPt: Vector3 | null = null; private landDist = 0;
@@ -159,7 +167,14 @@ export class Round {
     this.disposers.push(() => clearTimeout(pt));
   }
 
-  get ch(): CharDef { return this.sides.length ? this.sides[this.turn].char : charById(this.save.charId); }
+  get ch(): CharDef { return this.sides.length ? this.sides[this.turn].char : this.playerChar(); }
+  /** 玩家角色的實際能力（內定＋自由配點）；能力變更後下一次取得即同步到預估距離與擊球參數 */
+  playerChar(id = this.save.charId): CharDef { return charWithStats(charById(id), effStats(id, (this.save as any).chars?.[id])); }
+  /** 天賦判定用狀態：連續優異擊球數、是否攻向果嶺 */
+  private talCtx(club = this.club): TalentCtx {
+    const reach = club.maxDist * abilityMul(this.ch.stats).power * TALENT_RULE.senaReach;
+    return { streak: this.stats.streak, toGreen: club.type !== 'putter' && this.toCup() <= reach };
+  }
   // 對戰電腦：sides[0] 為玩家、sides[1] 為電腦；目前出手者的資料放在 Round 既有欄位（ballPos、strokes、actor…）
   vs: VersusConfig | null = null; sides: Side[] = []; turn = 0;
   private otherBall: Mesh | null = null; private cpuT = 0; private cpuStage = 0; private forfeit = false;
@@ -236,7 +251,7 @@ export class Round {
     const lie = this.hole.material(this.ballPos[0], this.ballPos[2]);
     if (lie === Mat.GREEN) return CLUBS.length - 1;
     if (lie === Mat.FRINGE && dist < 12) return CLUBS.length - 1;
-    const pm = 1 + (this.ch.stats.power - 5) * 0.018;
+    const pm = abilityMul(this.ch.stats).power;
     let pick = 0;
     for (let i = 0; i < CLUBS.length - 1; i++) {
       if (lie !== Mat.TEE && CLUBS[i].id === '1W') continue;
@@ -262,9 +277,9 @@ export class Round {
     this.hud.setLock(null); this.hud.setCursor(0, false); this.hud.setStep(-1);
     this.actor.play(this.idleAnim()); this.actor.setVisible(true);
     this.cmd = []; this.cmdFail = false;
-    // 擊球點：每一桿（換人或桿數改變）重新置中；力量條逾時取消時保留玩家設定的擊球點
-    const sk = `${this.turn}:${this.strokes}:${this.ballPos.map(v => v.toFixed(2)).join(',')}`;
-    if (sk !== this.spinKey || this.club.type === 'putter') { this.spinKey = sk; this.spin = { x: 0, y: 0 }; }
+    // 擊球點（V4.0）：玩家選定後一直記憶（跨桿、跨洞、跨場，存於存檔），直到玩家自己改變；
+    // 推桿不使用擊球點（本桿視為中央，但不覆蓋記憶）；電腦與對手回合使用中央
+    this.spin = this.ownTurn && this.club.type !== 'putter' ? clampSpin(this.save.spin || { x: 0, y: 0 }) : { x: 0, y: 0 };
     this.hud.closeSpinPanel(); this.hud.setShotSpin(this.spin.x, this.spin.y, this.spinR);
     this.easyPlan = null; this.skillChoice = undefined;
     if (this.easy) this.computeEasy();
@@ -283,7 +298,7 @@ export class Round {
   lieNow(): LieInfo { return lieInfo(this.hole, this.ballPos, this.heading, this.club); }
   get spinR() { return this.club.type === 'putter' ? 0 : spinStrength(this.spin); }
   private updateZones() {
-    this.zones = zonesFor(this.club, this.ch, this.lieNow(), false, this.itemOn.acc, this.spinR);
+    this.zones = zonesFor(this.club, this.ch, this.lieNow(), false, this.itemOn.acc, this.spinR, this.talCtx());
     this.hud.setZones(this.zones, BAR.center);
     this.hud.setGuide(this.easyPlan ? this.easyPlan.power : this.club.type === 'putter' ? Math.min(100, this.toCup() / this.puttRange * 100) : null);
   }
@@ -294,7 +309,9 @@ export class Round {
     if (this.state === 'flight') { return; }
     if (this.state === 'aim') {
       if (this.camMode === 'free' || this.camMode === 'top') { this.camMode = 'normal'; this.hud.toast('返回擊球視角', 800); return; }
-      this.state = 'bar'; this.meter.start(ts); this.hud.setStep(0); A.sfxTick();
+      this.state = 'bar';
+      this.meter.speed = abilityMul(this.ch.stats).bar * (this.ch.id === 'soma' && this.club.type === 'putter' ? 1 - TALENTS.soma.value : 1);   // 控制能力／蒼真推桿天賦
+      this.meter.start(ts); this.hud.setStep(0); A.sfxTick();
       this.lookMode = false; this.camYawOff = 0;
       this.hud.closeSpinPanel();
       if (this.easy && this.easyPlan?.skill) { this.armed = this.easyPlan.skill; this.cmd = [...this.armed.cmd]; }
@@ -309,7 +326,7 @@ export class Round {
       this.meter.lock(ts); this.hud.setLock(this.meter.power); this.hud.setStep(1); A.sfxTick(true); this.haptic(10);
       this.previewDirty = true;
       const over = this.meter.power > BAR.overStart;
-      if (over) { this.zones = zonesFor(this.club, this.ch, this.lieNow(), true, this.itemOn.acc, this.spinR); this.hud.setZones(this.zones, BAR.center); }
+      if (over) { this.zones = zonesFor(this.club, this.ch, this.lieNow(), true, this.itemOn.acc, this.spinR, this.talCtx()); this.hud.setZones(this.zones, BAR.center); }
       this.renderCmd();
       return;
     }
@@ -335,7 +352,7 @@ export class Round {
     const plan = planShot({
       pos: this.ballPos, heading: this.heading, club: this.club, ch: this.ch, lie: this.lie,
       power: this.meter.power, accOffset: skill ? easyOff : off, zones: this.zones, skill, windFeather: this.itemOn.feather,
-      li, spin: this.spin, spinCmd: sk || this.cmdFail ? undefined : this.cmd, easy: this.easy,
+      li, spin: this.spin, spinCmd: sk || this.cmdFail ? undefined : this.cmd, easy: this.easy, tal: this.talCtx(),
     });
     const usedSkill = plan.skill;
     const wind: [number, number] = [Math.sin(this.wind.dir) * this.wind.speed, Math.cos(this.wind.dir) * this.wind.speed];
@@ -427,6 +444,11 @@ export class Round {
     const lk = this.lucky; this.lucky = null;
     if (!sb) { this.hud.pendingClear(); return; }
     this.stats = sb.stats;
+    // 經驗紀錄：只記錄本機玩家自己的擊球（電腦與遠端對手不記錄）
+    if (!this.locked) {
+      if (this.practice) this.practiceExp(end);
+      else this.shotLog.push({ charId: this.ch.id, events: sb.events });
+    }
     const luckyEv = sb.events.find(e => e.cat === 'lucky');
     if (end === 'cup' && luckyEv) this.hud.pendingConfirm(luckyEv.gp, sb.strokesAfter === 1 ? 'hio' : luckyEv.key === 'putt' ? 'putt' : 'chip', this.turnRow());
     else if (lk?.on) this.hud.pendingFail();
@@ -434,6 +456,30 @@ export class Round {
     const late = sb.events.filter(e => e.cat !== 'perfect' && e.cat !== 'spin' && e.cat !== 'special' && e.cat !== 'lucky');
     if (late.length) this.hud.bonusPops(late, this.turnRow(), this.popName());
     this.refreshHud();
+  }
+
+  /** 練習場：每個有效擊球 1～3 EXP（移動距離過短、與上一桿操作幾乎相同且間隔太短不計，每日上限 150） */
+  private practiceExp(end: SimResult['end']) {
+    const p = this.play; if (!p) return;
+    const moved = Math.hypot(p.res.final[0] - this.prevPos[0], p.res.final[2] - this.prevPos[2]);
+    const now = performance.now(), lp = this.lastPractice;
+    const same = !!lp && lp.club === this.club.id && Math.abs(lp.power - this.meter.power) < 2 && Math.abs(lp.heading - this.heading) < 0.01 && now - lp.t < EXP.practice.repeatMs;
+    this.lastPractice = { club: this.club.id, power: this.meter.power, heading: this.heading, t: now };
+    let x = end === 'rest' || end === 'cup' ? practiceShotExp(p.grade, moved, same) : 0;
+    const day = new Date().toISOString().slice(0, 10);
+    const pr = this.save.practice && this.save.practice.day === day ? this.save.practice : { day, exp: 0 };
+    x = Math.max(0, Math.min(x, EXP.practice.dailyCap - pr.exp));
+    if (!x) return;
+    this.save.practice = { day, exp: pr.exp + x };
+    const id = this.ch.id;
+    const me: MatchExp = { base: 0, skill: x, mult: 1, total: x, perChar: { [id]: { base: 0, skill: x, total: x } }, account: x, events: [], multLabel: '練習場' };
+    const g = applyMatchExp(this.save, me);
+    writeSave(this.save);
+    const c = g.chars[id];
+    if (c && c.to > c.from) this.hud.toast(`LEVEL UP！${this.ch.name} Lv.${c.from} → ${c.to}（+${c.points} 能力點，可在人物畫面培養）`, 3000);
+    else this.hud.toast(`練習經驗 +${x} EXP`, 900);
+    if (g.account.to > g.account.from) setTimeout(() => this.hud.toast(`帳號等級提升！Lv.${g.account.to}`, 2200), 1200);
+    this.updateZones();
   }
 
   private finishFlight() {
@@ -526,7 +572,7 @@ export class Round {
     this.state = 'done';
     this.save.energy = Math.min(300, this.save.energy + 40);
     writeSave(this.save);
-    this.onFinish({ strokes: this.strokes, par: this.hole.d.par, name, perfects: this.perfects, longest: this.longest, skillUsed: this.skillUsed, holeInOne: holed && this.strokes === 1, stats: this.stats, charId: this.ch.id });
+    this.onFinish({ strokes: this.strokes, par: this.hole.d.par, name, perfects: this.perfects, longest: this.longest, skillUsed: this.skillUsed, holeInOne: holed && this.strokes === 1, stats: this.stats, charId: this.ch.id, shotLog: this.shotLog, holed });
   }
   private after(sec: number, fn: () => void) { this.state = 'wait'; this.waitT = sec; this.waitNext = fn; }
 
@@ -543,10 +589,17 @@ export class Round {
   cycleClub(d: number) {
     if (this.state !== 'aim' || this.locked) return;
     this.clubIdx = (this.clubIdx + d + CLUBS.length) % CLUBS.length;
+    this.syncSpinToClub();
     if (this.easy) this.computeEasy(true);
     this.previewDirty = true; this.updateZones(); this.refreshHud();
     this.hud.toast(this.club.name, 700);
     if (this.actor.animName === 'address' || this.actor.animName === 'puttAddress') this.actor.play(this.idleAnim());
+  }
+  /** 換桿：推桿本桿用中央；換回一般球桿時恢復記憶的擊球點 */
+  private syncSpinToClub() {
+    if (!this.ownTurn) return;
+    this.spin = this.club.type === 'putter' ? { x: 0, y: 0 } : clampSpin(this.save.spin || { x: 0, y: 0 });
+    this.hud.setShotSpin(this.spin.x, this.spin.y, this.spinR);
   }
   private idleAnim() { return this.club.type === 'putter' ? 'puttAddress' : 'address'; }
   cycleCam() {
@@ -567,7 +620,7 @@ export class Round {
     const dist = this.toCup();
     if (!keepClub) this.clubIdx = this.recommendClub();
     const club = this.club; const putt = club.type === 'putter';
-    const reach = putt ? dist : club.maxDist * (1 + (this.ch.stats.power - 5) * 0.018) * lieInfo(this.hole, b, Math.atan2(cup.x - b[0], cup.z - b[2]), club).powerF;
+    const reach = putt ? dist : club.maxDist * abilityMul(this.ch.stats).power * lieInfo(this.hole, b, Math.atan2(cup.x - b[0], cup.z - b[2]), club).powerF;
     let target: [number, number];
     let toPin = putt || reach >= dist * 0.97;
     if (toPin) target = [cup.x, cup.z];
@@ -587,12 +640,12 @@ export class Round {
       else if (!toPin && lie === Mat.TEE) skill = pick('dragon');
     }
     let heading = Math.atan2(target[0] - b[0], target[1] - b[2]);
-    const zones = zonesFor(club, this.ch, lieInfo(this.hole, b, heading, club), false, false, putt ? 0 : spinStrength(this.spin));
+    const zones = zonesFor(club, this.ch, lieInfo(this.hole, b, heading, club), false, false, putt ? 0 : spinStrength(this.spin), this.talCtx(club));
     const tDist = Math.hypot(target[0] - b[0], target[1] - b[2]);
     let power = Math.min(100, Math.max(5, tDist / reach * 100 * (putt ? 1.05 : 1)));
     let best = { err: 1e9, heading, power };
     for (let it = 0; it < 6; it++) {
-      const pl = planShot({ pos: b, heading, club, ch: this.ch, lie, power, accOffset: 0, zones, skill, windFeather: false, li: lieInfo(this.hole, b, heading, club), spin: this.spin, easy: true, spinCmd: skill ? undefined : spinShotFor(this.spin)?.cmd });
+      const pl = planShot({ pos: b, heading, club, ch: this.ch, lie, power, accOffset: 0, zones, skill, windFeather: false, li: lieInfo(this.hole, b, heading, club), spin: this.spin, easy: true, tal: this.talCtx(club), spinCmd: skill ? undefined : spinShotFor(this.spin)?.cmd });
       const r = simulate({ pos: [...b], vel: pl.vel, spin: pl.spin, wind, fx: pl.fx, terrain: this.hole, maxT: 25 });
       const ex = r.final[0] - b[0], ez = r.final[2] - b[2];
       const err = r.end === 'cup' ? 0 : Math.hypot(r.final[0] - target[0], r.final[2] - target[1]) + (r.end === 'water' || r.end === 'ob' ? 80 : 0);
@@ -828,7 +881,7 @@ export class Round {
     const sk = this.armed && (this.easy || this.cmd.length === this.armed.cmd.length) ? this.armed : null;
     const ex = this.expectedCmd();
     const plan = planShot({ pos: this.ballPos, heading: this.heading, club, ch: this.ch, lie: this.lie, power, accOffset: 0, zones: this.zones, skill: sk, windFeather: this.itemOn.feather,
-      li: this.lieNow(), spin: this.spin, easy: this.easy, spinCmd: !sk && ex && !this.cmdFail && (this.easy || this.cmd.length === ex.cmd.length) ? ex.cmd : undefined });
+      li: this.lieNow(), spin: this.spin, easy: this.easy, tal: this.talCtx(), spinCmd: !sk && ex && !this.cmdFail && (this.easy || this.cmd.length === ex.cmd.length) ? ex.cmd : undefined });
     const w = this.itemOn.feather ? 0 : 0.6;
     const wind: [number, number] = [Math.sin(this.wind.dir) * this.wind.speed * w, Math.cos(this.wind.dir) * this.wind.speed * w];
     const res = simulate({ pos: [...this.ballPos], vel: plan.vel, spin: plan.spin, wind, fx: plan.fx, terrain: this.hole, maxT: 15 });
@@ -941,7 +994,7 @@ export class Round {
       h.setBoard(this.sides.map((sd, i) => ({ name: sd.cpu ? `電腦・${sd.name}` : sd.name, cur: i === this.turn, cpu: sd.cpu, avatar: sd.char.avatar, score: sd.done ? (sd.holed ? `${sd.strokes} ✓` : '棄') : `${sd.strokes}`, me: !sd.cpu && !sd.remote, gp: sd.stats.gp })));
     } else h.setBoard([{ name: this.save.name || this.ch.name, avatar: this.ch.avatar || 'art/ui/av_haneu.webp', score: `${this.strokes}`, me: true, gp: this.stats.gp }]);
     const li = this.lieNow();
-    const est = this.club.type === 'putter' ? this.puttRange : this.club.maxDist * (1 + (this.ch.stats.power - 5) * 0.018) * li.powerF;
+    const est = this.club.type === 'putter' ? this.puttRange : this.club.maxDist * abilityMul(this.ch.stats).power * li.powerF;
     h.setDist(this.toCup(), c.y - (b[1] - R), CLUBS[this.recommendClub()].id, est);
     h.setClub(this.club.id);
     h.setEnergy(this.energyNow);
@@ -1082,11 +1135,11 @@ export class Round {
   /** 由 main 在建構後呼叫：建立電腦球手（獨立動畫圖集，預設隱藏），玩家先開球 */
   setupVersus(cfg: VersusConfig, cpuAtlas: AtlasDef) {
     this.vs = cfg;
-    const cpuChar = charById(cfg.cpuId);
+    const cpuChar = charWithStats(charById(cfg.cpuId), autoAlloc(cfg.cpuId, CPU_PROG_LEVEL[cfg.level] ?? 25));   // 電腦：依難度的等級自動配點
     const cpuActor = new SpriteActor(this.scene, cpuAtlas); cpuActor.setVisible(false); cpuActor.play('address');
     const tee: V3 = [...this.ballPos];
     this.sides = [
-      { cpu: false, char: charById(this.save.charId), name: this.save.name || charById(this.save.charId).name, actor: this.actor, actorFront: this.actorFront, actorBack: this.actorBack, ballPos: [...tee], prevPos: [...tee], strokes: 0, perfects: 0, longest: 0, skillUsed: 0, done: false, result: '', holed: false, stats: newStats() },
+      { cpu: false, char: this.playerChar(), name: this.save.name || charById(this.save.charId).name, actor: this.actor, actorFront: this.actorFront, actorBack: this.actorBack, ballPos: [...tee], prevPos: [...tee], strokes: 0, perfects: 0, longest: 0, skillUsed: 0, done: false, result: '', holed: false, stats: newStats() },
       { cpu: true, char: cpuChar, name: cpuChar.name, actor: cpuActor, actorFront: cpuActor, actorBack: null, ballPos: [...tee], prevPos: [...tee], strokes: 0, perfects: 0, longest: 0, skillUsed: 0, done: false, result: '', holed: false, stats: newStats() },
     ];
     this.turn = 0;
@@ -1167,7 +1220,7 @@ export class Round {
     writeSave(this.save);
     this.onFinish({
       strokes: p.strokes, par: this.hole.d.par, name: p.result || 'GIVE UP', perfects: p.perfects, longest: p.longest, skillUsed: p.skillUsed, holeInOne: p.holed && p.strokes === 1,
-      stats: p.stats, charId: p.char.id,
+      stats: p.stats, charId: p.char.id, shotLog: this.shotLog, holed: p.holed,
       versus: { outcome, level: this.vs!.level, cpuName: c.name, cpuAvatar: c.char.avatar, cpuStrokes: c.strokes, cpuResult: c.result || '—', forfeit: this.forfeit,
         cpuCharId: c.char.id, cpuStats: c.stats, myName: p.name, decided },
     });
@@ -1185,7 +1238,8 @@ export class Round {
       const actor = me ? this.actorFront : new SpriteActor(this.scene, atlases[pl.char_id]);
       if (!me) { actor.setVisible(false); actor.play('address'); }
       const ball = [...pl.ball] as V3;
-      return { cpu: false, remote: !me, uid: pl.user_id, char: charById(pl.char_id), name: pl.nickname, actor, actorFront: actor, actorBack: me ? this.actorBack : null,
+      // 線上：角色能力使用開局時伺服器鎖定的能力快照（ability）
+      return { cpu: false, remote: !me, uid: pl.user_id, char: charWithStats(charById(pl.char_id), (pl as any).ability), name: pl.nickname, actor, actorFront: actor, actorBack: me ? this.actorBack : null,
         ballPos: ball, prevPos: [...ball] as V3, strokes: pl.strokes, perfects: 0, longest: 0, skillUsed: 0, done: pl.done, result: pl.result || '', holed: pl.holed,
         stats: { ...normStats((pl as any).stats, ONLINE_RULE.energyStart), gp: (pl as any).gp ?? 0 } };
     });
@@ -1306,7 +1360,7 @@ export class Round {
     const decided: VersusResult['decided'] = p.reason === 'forfeit' ? 'forfeit' : (p.decided as any) || (outcome === 'draw' ? 'draw' : 'strokes');
     this.onFinish({
       strokes: me.strokes ?? sdMe.strokes, par: this.hole.d.par, name: me.holed ? (me.result || 'PAR') : 'GIVE UP', perfects: myStats.perfects, longest: myStats.longestDrive, skillUsed: myStats.specials, holeInOne: !!me.holed && me.strokes === 1,
-      stats: myStats, charId: me.char_id || sdMe.char.id,
+      stats: myStats, charId: me.char_id || sdMe.char.id, shotLog: this.shotLog, holed: !!me.holed,
       versus: { outcome, level: 'online', cpuName: op.nickname || '對手', cpuAvatar: charById(op.char_id || 'haneu').avatar, cpuStrokes: op.strokes ?? 0, cpuResult: op.holed ? (op.result || '') : 'GIVE UP', forfeit: p.reason === 'forfeit' && outcome === 'lose',
         cpuCharId: op.char_id || 'haneu', cpuStats: opStats, myName: me.nickname || sdMe.name, decided },
     });
@@ -1317,7 +1371,7 @@ export class Round {
   openClubs() {
     if (this.state !== 'aim' || this.locked) return;
     this.panel(`<h3>選擇球桿</h3><div class="grid clubs">${CLUBS.map((c, i) => `<div class="cell ${i === this.clubIdx ? 'sel' : ''}" data-v="${i}"><b>${c.id}</b><small>${c.type === 'putter' ? '推桿' : (c.maxDist * YD).toFixed(0) + 'yd'}</small></div>`).join('')}</div>`,
-      (el) => { this.clubIdx = +el.dataset.v!; this.previewDirty = true; this.updateZones(); this.refreshHud(); });
+      (el) => { this.clubIdx = +el.dataset.v!; this.syncSpinToClub(); this.previewDirty = true; this.updateZones(); this.refreshHud(); });
   }
   openSkills() {
     if (this.state !== 'aim' || this.locked) return;
@@ -1464,6 +1518,14 @@ export class Round {
   setSpin(p: SpinPoint) {
     if (this.club.type === 'putter') p = { x: 0, y: 0 };
     this.spin = clampSpin(p);
+    if (this.ownTurn && this.club.type !== 'putter' && this.state === 'aim') {
+      const q = { x: Math.round(this.spin.x * 1000) / 1000, y: Math.round(this.spin.y * 1000) / 1000 };
+      const o = this.save.spin;
+      if (!o || o.x !== q.x || o.y !== q.y) {   // 只在玩家改變擊球點時寫入；拖曳中節流 600ms 寫一次本機存檔
+        this.save.spin = q;
+        clearTimeout(this.spinSaveT); this.spinSaveT = window.setTimeout(() => writeSave(this.save), 600);
+      }
+    }
     const r = this.spinR;
     this.hud.setShotSpin(this.spin.x, this.spin.y, r);
     const d = spinShotFor(this.spin);

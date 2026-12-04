@@ -2,6 +2,7 @@
 import { ApiError, cleanNick, rateLimit, rpc, serve } from '../_shared/http.ts';
 import { holeSetup } from '../_shared/course.ts';
 import { CHARACTERS } from '../_shared/game/gameData.ts';
+import { abilityFromSave } from '../_shared/game/progression.ts';
 
 const charOk = (id: unknown) => typeof id === 'string' && CHARACTERS.some(c => c.id === id && c.artReady);
 
@@ -33,7 +34,13 @@ serve('sg-room', async ({ body, sb, uid }) => {
     const { data: room, error } = await sb.from('sg_rooms').select('course_id, hole_idx').eq('id', body.roomId).single();
     if (error || !room) throw new ApiError(404, 'ROOM_NOT_FOUND', '房間不存在');
     const s = holeSetup(room.course_id, room.hole_idx);
-    return await rpc(sb, 'sg_match_start', { p_user: uid, p_room: body.roomId, p_par: s.par, p_tee: s.tee, p_cup: s.cup, p_wind: s.wind });
+    // 能力快照：依每位成員的雲端存檔，以共用規則驗證配點後計算實際能力（沒有雲端存檔或驗證失敗 → 內定能力）
+    const { data: mem } = await sb.from('sg_room_members').select('user_id, char_id').eq('room_id', body.roomId);
+    const ids = (mem || []).map((m: any) => m.user_id);
+    const { data: saves } = ids.length ? await sb.from('sg_saves').select('user_id, data').in('user_id', ids) : { data: [] as any[] };
+    const abilities: Record<string, number[]> = {};
+    for (const m of mem || []) abilities[m.user_id] = abilityFromSave((saves || []).find((x: any) => x.user_id === m.user_id)?.data, m.char_id);
+    return await rpc(sb, 'sg_match_start', { p_user: uid, p_room: body.roomId, p_par: s.par, p_tee: s.tee, p_cup: s.cup, p_wind: s.wind, p_abilities: abilities });
   }
   if (a === 'list') {
     await rateLimit(sb, uid, 'room_list', 30, 60);

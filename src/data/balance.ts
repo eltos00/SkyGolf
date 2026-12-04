@@ -13,7 +13,6 @@ export const SPIN = {
   backAdd: 0.85,             // 後旋：原有後旋 × (1 + backAdd × 強度)
   launchTop: -1.5,          // 滿強度前旋仰角修正（度）
   launchBack: 3,             // 滿強度後旋仰角修正（度）
-  statBase: 0.7, statK: 0.05, // 角色彎球／旋轉能力係數 = statBase + 能力值 × statK（6 → 1.0、9 → 1.15）
   perfectShrink: 0.35,       // 滿強度時 PERFECT 區縮小 35%
   greatShrink: 0.15,         // 滿強度時 GREAT 區縮小 15%
   shotBoost: 1.6,            // 旋轉球指令成立時，旋轉效果倍率

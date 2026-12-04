@@ -78,7 +78,38 @@ class AtlasLayer {
     return mesh;
   }
   aspect(name: string) { const it = this.def.items[name]; return it.w / it.h; }
+  /**
+   * 拍翅用的分段四邊形：以 pivot（由下往上的高度比例）把圖片分成「身體」與「翅膀」兩區，
+   * 翅膀區再切成 WING_ROWS 段，讓翅尖可以比翅根晚一點擺動。回傳每列的基準高度供逐幀更新。
+   */
+  flapQuad(name: string, pivot: number, side: 1 | -1) {
+    const it = this.def.items[name], S = this.def.size / (this.def.scale || 1);
+    const e = 0.5 / S;
+    const u0 = it.x / S + e, u1 = (it.x + it.w) / S - e;
+    const vT = 1 - it.y / S - e, vB = 1 - (it.y + it.h) / S + e;
+    // 列高度（0＝圖片底、1＝圖片頂），一定包含 pivot
+    const ys: number[] = [];
+    const lo = side === 1 ? [0] : Array.from({ length: WING_ROWS + 1 }, (_, i) => pivot * i / WING_ROWS);
+    const hi = side === 1 ? Array.from({ length: WING_ROWS + 1 }, (_, i) => pivot + (1 - pivot) * i / WING_ROWS) : [1];
+    for (const y of lo) ys.push(y);
+    for (const y of hi) if (y > ys[ys.length - 1] + 1e-6) ys.push(y);
+    const pos: number[] = [], uvs: number[] = [], idx: number[] = [], nrm: number[] = [];
+    ys.forEach((y, r) => {
+      const v = vB + (vT - vB) * y;
+      pos.push(-0.5, y, 0, 0.5, y, 0); uvs.push(u0, v, u1, v); nrm.push(0, 0, -1, 0, 0, -1);
+      if (r > 0) { const a = (r - 1) * 2; idx.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+    });
+    const vd = new VertexData();
+    vd.positions = pos; vd.uvs = uvs; vd.indices = idx; vd.normals = nrm;
+    const mesh = new Mesh('spr_' + name, this.scene); vd.applyToMesh(mesh, true);
+    mesh.material = this.mat; mesh.isPickable = false; mesh.alwaysSelectAsActiveMesh = true;
+    return { mesh, ys, pos: new Float32Array(pos) };
+  }
 }
+const WING_ROWS = 4;
+
+/** 拍翅設定：pivot＝身體與翅膀分界（由下往上的比例），side 1＝翅膀在上方、-1＝在下方；fold＝最大摺疊程度（0～1） */
+export interface FlapOpts { pivot: number; side?: 1 | -1; fold: number; hz: number; glide?: number }
 
 export class EnvSprites {
   layers = new Map<string, AtlasLayer>();
@@ -119,6 +150,43 @@ export class EnvSprites {
     const m = L.quad(name);
     m.scaling.set(height * L.aspect(name) * (flip ? -1 : 1), height, 1); m.position.copyFrom(base);
     this.dynamic.push({ mesh: m, base: base.clone(), update });
+    return m;
+  }
+  /**
+   * 會拍翅的飛行物件：翅膀區依相位上下摺疊（下拍快、上拍慢），翅尖比翅根稍晚。
+   * glide＞0 時會穿插滑翔（翅膀停在展開位置）。只更新十幾個頂點，不增加繪製呼叫。
+   */
+  addFlyer(cat: string, name: string, base: Vector3, height: number, f: FlapOpts, update?: (m: Mesh, t: number, base: Vector3) => void, fogMul = 1, flip = false) {
+    if (!this.has(cat, name)) return null;
+    const L = this.layer(cat, fogMul, 0, '_d' + fogMul);
+    const side = f.side ?? 1;
+    const q = L.flapQuad(name, f.pivot, side);
+    const m = q.mesh;
+    m.scaling.set(height * L.aspect(name) * (flip ? -1 : 1), height, 1); m.position.copyFrom(base);
+    const ph0 = (base.x * 0.37 + base.z * 0.11) % (Math.PI * 2);   // 每隻鳥相位不同
+    const buf = q.pos;
+    const flap = (mm: Mesh, t: number, b: Vector3) => {
+      update?.(mm, t, b);
+      if (!mm.isEnabled()) return;
+      // 滑翔：以慢速包絡控制是否拍翅
+      const g = f.glide ? Math.max(0, Math.sin(t * 0.45 + ph0)) : 0;
+      const amp = f.glide ? 1 - Math.min(1, g * (1 + f.glide)) : 1;
+      for (let r = 0; r < q.ys.length; r++) {
+        const y = q.ys[r];
+        const inWing = side === 1 ? y > f.pivot : y < f.pivot;
+        let ny = y;
+        if (inWing) {
+          const s = side === 1 ? (y - f.pivot) / (1 - f.pivot) : (f.pivot - y) / f.pivot;   // 0＝翅根、1＝翅尖
+          const a = (t * f.hz * Math.PI * 2 + ph0 - s * 0.6);
+          const w = 0.5 + 0.5 * Math.cos(a + 0.35 * Math.sin(a));                           // 下拍較快
+          const k = 1 - f.fold * amp * (1 - w) * (0.75 + 0.25 * s);
+          ny = f.pivot + (y - f.pivot) * k;
+        }
+        buf[r * 6 + 1] = ny; buf[r * 6 + 4] = ny;
+      }
+      mm.updateVerticesData('position', buf);
+    };
+    this.dynamic.push({ mesh: m, base: base.clone(), update: flap });
     return m;
   }
   build() {

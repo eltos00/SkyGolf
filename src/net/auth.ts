@@ -1,3 +1,4 @@
+import { applyMatchExp, type GrantResult } from '../data/progression';
 // 帳號服務：訪客自動建立／恢復、訪客升級正式帳號（同一個 UID）、密碼登入、忘記密碼、登出回到訪客、雲端存檔同步
 // 原則：
 // - 玩家不需要註冊即可遊玩；只有確認沒有任何身分時才建立新訪客
@@ -161,13 +162,21 @@ export function sync(reason: string, force = false): Promise<void> {
   return syncing;
 }
 /** 線上對戰結束：由伺服器確認勝負後發放獎勵（每場只能領一次） */
-export async function claimOnlineReward(matchId: string): Promise<{ granted: number; outcome?: string } | null> {
+/** 線上對戰獎勵：金幣與經驗由伺服器依正式比賽結果計算（同一比賽只能領一次）。
+ *  有雲端存檔 → 伺服器直接寫入並回傳新存檔；訪客沒有雲端存檔 → 依伺服器計算的數值寫入本機存檔 */
+export async function claimOnlineReward(matchId: string): Promise<{ granted: number; outcome?: string; grant?: any; levels?: GrantResult | null } | null> {
   if (acct.kind === 'account') await sync('claim');
-  const r = await call<any>('sg-save', { action: 'claim', matchId }, { timeoutMs: 10000 });
+  const r = await call<any>('sg-save', { action: 'claim', matchId }, { timeoutMs: 12000 });
   if (!r.ok) return null;
+  const grant = r.data.grant || null;
+  let levels: GrantResult | null = grant?.levels || null;
   if (r.data.rev && r.data.data) { await markSynced(r.data.rev, r.data.data); hooks.onSaveReplaced(store.data!); }
-  else if (r.data.granted > 0 && store.data) { store.data.coins += r.data.granted; writeSave(store.data, true); }
-  return { granted: r.data.granted || 0, outcome: r.data.outcome };
+  else if (!r.data.already && store.data) {
+    store.data.coins += r.data.granted || 0;
+    if (grant?.exp) levels = applyMatchExp(store.data, grant.exp, { [grant.charId]: grant.holed ? 1 : 0 }, [grant.charId]);
+    writeSave(store.data, true);
+  }
+  return { granted: r.data.granted || 0, outcome: r.data.outcome, grant, levels };
 }
 
 // ---------- 訪客升級正式帳號 ----------

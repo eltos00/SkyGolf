@@ -209,5 +209,49 @@ const cF = await rpc('sg_claim_online_reward', [B, st2.match_id]);
 ok(cF.granted === 0, '比賽中途離開（棄權）不發放任何獎勵');
 ok((await rpc('sg_claim_online_reward', [C, matchId])).error === 'NOT_MEMBER', '非參賽者不能領獎');
 
+
+console.log('V4.0 成長系統：能力快照、領取準備／原子提交、角色等級合理性');
+{
+  // 能力快照：開局時鎖定，非法數值（超過 30、長度不對）改為 null（伺服器使用內定能力）
+  const rc = await rpc('sg_room_create', [A, '玩家A', 'leo', false]); await rpc('sg_room_join', [B, rc.room.code, '玩家B', 'sena']);
+  await rpc('sg_room_ready', [B, rc.room.id, true, 'sena']);
+  const ms = await rpc('sg_match_start', [A, rc.room.id, 4, [0, 0, 0], { x: 0, y: 0, z: 0 }, { dir: 0, speed: 0 }, { [A]: [30, 8, 8, 8, 8], [B]: [31, 0, 0, 0, 0] }]);
+  const ab = await q('select user_id, ability from sg_match_players where match_id = $1 order by seat', [ms.match_id]);
+  ok(JSON.stringify(ab[0].ability) === '[30,8,8,8,8]' && ab[1].ability === null, '開局鎖定能力快照；超過 30 的偽造能力不採用');
+  const rv = await rpc('sg_shot_reserve', [id(), ms.match_id, (await q('select turn_id from sg_matches where id = $1', [ms.match_id]))[0].turn_id, A, null, {}]);
+  ok(JSON.stringify(rv.ability) === '[30,8,8,8,8]', '擊球預留回傳開局快照（比賽中不可變更）');
+  await rpc('sg_room_leave', [B, rc.room.id]);
+}
+{
+  // 領取準備 → 原子提交：同一比賽只能成功一次；存檔版本不符整筆回復
+  const pre = await rpc('sg_claim_prepare', [B, st2.match_id]);
+  ok(pre.already === true, '已用舊版領取的比賽，準備階段回報已領取');
+  const fresh = (await q(`select m.id from sg_matches m join sg_match_results r on r.match_id = m.id
+     where not exists (select 1 from sg_reward_claims c where c.match_id = m.id and c.user_id = $1)
+       and exists (select 1 from sg_match_players p where p.match_id = m.id and p.user_id = $1) limit 1`, [A]))[0]?.id;
+  if (fresh) {
+    const pr = await rpc('sg_claim_prepare', [A, fresh]);
+    ok(pr.already === false && Array.isArray(pr.shots) && pr.save?.rev >= 1, `準備階段回傳正式擊球事件與雲端存檔版本（rev ${pr.save?.rev}）`);
+    let conflict = false;
+    try { await rpc('sg_claim_commit', [A, fresh, 100, { exp: 1 }, pr.save.rev + 99, { ...pr.save.data, coins: pr.save.data.coins + 100 }]); } catch (e: any) { conflict = /SAVE_CONFLICT/.test(String(e?.message)); }
+    const after = await q('select count(*)::int n from sg_reward_claims where match_id = $1 and user_id = $2', [fresh, A]);
+    ok(conflict && after[0].n === 0, '存檔版本不符 → SAVE_CONFLICT，領取紀錄一起回復（可重試）');
+    const cm = await rpc('sg_claim_commit', [A, fresh, 100, { exp: 1 }, pr.save.rev, { ...pr.save.data, coins: pr.save.data.coins + 100 }]);
+    const cm2 = await rpc('sg_claim_commit', [A, fresh, 100, { exp: 1 }, cm.rev, { ...cm.data, coins: cm.data.coins + 100 }]);
+    ok(cm.granted === 100 && cm.rev === pr.save.rev + 1 && cm2.already === true && cm2.granted === 0, '提交成功一次；重複提交不再發放');
+  } else ok(false, '找不到可測試的未領取比賽');
+}
+{
+  // 角色等級合理性：單次上傳所有角色合計最多提升 60 級
+  const cur = (await q('select rev, data from sg_saves where user_id = $1', [A]))[0];
+  const lv = (n: number) => ({ level: n, exp: 0, alloc: [0, 0, 0, 0, 0], unspent: n - 1, holes: 0, matches: 0, ach: [] });
+  const okPush = await rpc('sg_save_push', [A, cur.rev, { ...cur.data, chars: { haneu: lv(20), sena: lv(10) } }, id(), 'devA']);
+  ok(okPush.state === 'ok', '合理的離線成長（合計 +28 級）可同步');
+  const bad = await rpc('sg_save_push', [A, okPush.rev, { ...okPush.data, chars: { ...okPush.data.chars, ruri: lv(99) } }, id(), 'devA']);
+  ok(bad.state === 'rejected', '一次暴增 98 級的角色資料被拒絕，伺服器資料不變');
+  const lvl = await rpc('sg_save_push', [A, okPush.rev, { ...okPush.data, level: 1001 }, id(), 'devA']);
+  ok(lvl.state === 'rejected', '帳號等級超過 1000 被拒絕');
+}
+
 console.log(`\n結果：${pass} 通過、${fail} 失敗`);
 process.exit(fail ? 1 : 0);

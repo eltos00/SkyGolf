@@ -4,6 +4,7 @@ import { ClubDef, CharDef, SkillDef, Arrow } from './gameData.ts';
 import { Mat } from './course.ts';
 import { LaunchSpec, SimFx, launchVectors, speedForDistance, V3, TerrainLike } from './physics.ts';
 import { SPIN, SPIN_SHOTS, SPIN_RULE, SKILL_SPOT, TERRAIN, TERRAIN_RULE, type SpinShotDef, type TerrainDef } from './balance.ts';
+import { abilityMul, PROG, TALENTS, TALENT_RULE } from './progression.ts';
 
 export type Grade = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS' | 'BAD';
 
@@ -17,13 +18,16 @@ export const BAR = {
 
 export class ShotMeter {
   phase: 0 | 1 | 2 | 3 = 0;
+  /** 力量條速度倍率（控制能力：1−(控制−15)×0.01；蒼真推桿 ×0.92）。只影響客戶端操作，伺服器只驗證結果範圍 */
+  speed = 1;
+  get up() { return BAR.upTime / this.speed; }
   t1 = 0; t2 = 0; t3 = 0;
   power = 0; riseEnd = 0; accPos = 0;
   cancelled = false;
 
   start(ts: number) { this.phase = 1; this.t1 = ts; this.cancelled = false; }
   powerAt(ts: number) {
-    const x = (ts - this.t1) / 1000 / BAR.upTime; // 0..2
+    const x = (ts - this.t1) / 1000 / this.up; // 0..2
     if (x <= 1) return x * 100;
     return Math.max(0, 200 - x * 100);
   }
@@ -31,18 +35,18 @@ export class ShotMeter {
     this.power = Math.min(100, this.powerAt(ts));
     this.t2 = ts; this.phase = 2;
     // 鎖定後游標繼續以相同速度跑到 100%，再回程判定精準（任何力量都有完整判定時間）
-    this.riseEnd = ts + (100 - this.power) / 100 * BAR.upTime * 1000;
+    this.riseEnd = ts + (100 - this.power) / 100 * this.up * 1000;
   }
   accAt(ts: number) {
-    if (ts < this.riseEnd) return this.power + (ts - this.t2) / 1000 / BAR.upTime * 100;
-    return 100 - ((ts - this.riseEnd) / 1000) * BAR.accSpeed;
+    if (ts < this.riseEnd) return this.power + (ts - this.t2) / 1000 / this.up * 100;
+    return 100 - ((ts - this.riseEnd) / 1000) * BAR.accSpeed * this.speed;
   }
   rising(ts: number) { return this.phase === 2 && ts < this.riseEnd; }
   impact(ts: number) { this.t3 = ts; this.accPos = this.accAt(ts); this.phase = 3; }
   /** 每幀呼叫；回傳自動事件 */
   /** 未按第二/第三下時自動取消，讓玩家重新調整力道與球技 */
   tick(ts: number): 'cancel' | null {
-    if (this.phase === 1 && (ts - this.t1) / 1000 >= BAR.upTime * 2) { this.phase = 0; this.cancelled = true; return 'cancel'; }
+    if (this.phase === 1 && (ts - this.t1) / 1000 >= this.up * 2) { this.phase = 0; this.cancelled = true; return 'cancel'; }
     if (this.phase === 2 && this.accAt(ts) <= -8) { this.phase = 0; this.cancelled = true; return 'cancel'; }
     return null;
   }
@@ -95,11 +99,14 @@ export function spinShotFor(p: SpinPoint): SpinShotDef | null {
   return SPIN_SHOTS.find(d => d.dir === sec) || null;
 }
 /** 高階球技的擊球點條件 */
-export function skillSpotOk(id: string, p: SpinPoint): boolean {
+export function skillSpotOk(id: string, p: SpinPoint, charId = ''): boolean {
   const req = SKILL_SPOT[id];
   if (!req) return true;
-  return spinStrength(p) >= req.min && angDiff(spinAngle(p), req.dir) <= req.tol;
+  const min = charId === 'alice' ? Math.max(0, req.min - TALENTS.alice.value) : req.min;   // 艾莉絲：魔力共鳴
+  return spinStrength(p) >= min && angDiff(spinAngle(p), req.dir) <= req.tol;
 }
+/** 天賦判定需要的比賽狀態 */
+export interface TalentCtx { streak?: number; toGreen?: boolean }
 
 // ---------- 地形（球位）：可重現，不使用隨機 ----------
 export interface LieInfo {
@@ -143,15 +150,18 @@ export function flatLie(mat: Mat): LieInfo {
 }
 
 export interface Zones { perfect: number; great: number; good: number; miss: number }
-export function zonesFor(club: ClubDef, ch: CharDef, lie: Mat | LieInfo, over: boolean, accItem: boolean, spinR = 0): Zones {
-  const st = ch.stats;
+export function zonesFor(club: ClubDef, ch: CharDef, lie: Mat | LieInfo, over: boolean, accItem: boolean, spinR = 0, tal?: TalentCtx): Zones {
+  const am = abilityMul(ch.stats);
   const li = typeof lie === 'number' ? flatLie(lie) : lie;
   const sr = club.type === 'putter' ? 0 : Math.max(0, Math.min(1, spinR));
-  let p = BAR.perfectHalf * club.accMul * (0.85 + st.accuracy * 0.02) * li.accF;
+  let accF = li.accF;
+  if (ch.id === 'kain' && li.mat === Mat.ROUGH) accF = 1 - (1 - accF) * (1 - TALENTS.kain.value);       // 凱恩：冷靜判斷
+  let p = BAR.perfectHalf * club.accMul * am.acc * accF;
+  if (ch.id === 'haneu' && club.type !== 'putter' && (tal?.streak || 0) >= TALENT_RULE.haneuStreak) p *= 1 + TALENTS.haneu.value;   // 晴羽：陽光節奏
   if (over) p *= 0.65;
   if (accItem) p *= 1.6;
   p *= 1 - SPIN.perfectShrink * sr;
-  const great = Math.max(p + 0.4, (p + 1.6 + st.control * 0.22) * (1 - SPIN.greatShrink * sr));
+  const great = Math.max(p + 0.4, (p + 1.6 + PROG.greatPad) * (1 - SPIN.greatShrink * sr));
   return { perfect: p, great, good: great + 2.6, miss: great + 5.5 };
 }
 export function gradeOf(off: number, z: Zones): Grade {
@@ -173,6 +183,7 @@ export interface ShotParams {
   spin?: SpinPoint;           // 擊球點
   spinCmd?: readonly Arrow[]; // 旋轉球方向指令（沒有選擇高階球技時）
   easy?: boolean;             // 輕鬆模式（降低旋轉球精準度要求）
+  tal?: TalentCtx;            // 天賦判定用的比賽狀態
 }
 export interface ShotPlan {
   vel: V3; spin: V3; fx: SimFx; grade: Grade; distTarget: number;
@@ -187,9 +198,12 @@ export function planShot(sp: ShotParams): ShotPlan {
   const li = sp.li || flatLie(sp.lie);
   const grade = gradeOf(sp.accOffset, sp.zones);
   const over = sp.power > BAR.overStart;
-  const powerMul = putt ? 1 : 1 + (ch.stats.power - 5) * 0.018;
-  let dist = club.maxDist * powerMul * (sp.power / 100) * li.powerF * (over ? 1.04 : 1);
-  const spec: LaunchSpec = { launchDeg: club.launch, backspinRpm: club.spin * (0.85 + ch.stats.spin * 0.03) * (putt ? 0 : li.spinF) };
+  const am = abilityMul(ch.stats);
+  const powerMul = putt ? 1 : am.power;
+  let powerF = li.powerF;
+  if (ch.id === 'leon' && (li.mat === Mat.BUNKER || li.mat === Mat.BEACH || li.mat === Mat.DEEP)) powerF = 1 - (1 - powerF) * (1 - TALENTS.leon.value);   // 里昂：逆境反擊
+  let dist = club.maxDist * powerMul * (sp.power / 100) * powerF * (over ? 1.04 : 1);
+  const spec: LaunchSpec = { launchDeg: club.launch, backspinRpm: club.spin * am.spin * (putt ? 0 : li.spinF) };
   const fx: SimFx = { windScale: sp.windFeather ? 0 : 1 };
   let speedMul = 1;
   let headingErr = 0;
@@ -199,19 +213,23 @@ export function planShot(sp: ShotParams): ShotPlan {
   let side = sgn * e * (putt ? 0 : 22);
   if (grade === 'BAD') { dist *= 0.55; headingErr += sgn * 7 * Math.PI / 180; side *= 1.5; }
   if (grade === 'MISS') dist *= 0.9;
+  if (ch.id === 'sena' && !putt && sp.tal?.toGreen) { headingErr *= 1 - TALENTS.sena.value; side *= 1 - TALENTS.sena.value; }   // 星奈：星光瞄準
+  const wood = club.type === 'wood';
+  if (ch.id === 'leo' && wood && grade === 'PERFECT' && sp.power >= TALENT_RULE.leoPower) dist *= 1 + TALENTS.leo.value;          // 雷歐：烈焰重擊
+  if (ch.id === 'futo') { fx.crossWind = 1 - TALENTS.futo.value; fx.heading = sp.heading; }                                       // 風斗：御風之翼
 
   const pt = putt ? SPIN_CENTER : clampSpin(sp.spin || SPIN_CENTER);
   const spinR = putt ? 0 : spinStrength(pt);
   let sk = grade === 'PERFECT' && !putt ? sp.skill : null;
-  if (sk && !skillSpotOk(sk.id, pt)) sk = null;
+  if (sk && !skillSpotOk(sk.id, pt, ch.id)) sk = null;
   if (sk) {
     switch (sk.id) {
       case 'comet': spec.launchDeg += 14; fx.dive = true; speedMul = 1.1; break;
       case 'thunder': spec.launchDeg = Math.max(4, spec.launchDeg - 5); fx.windScale = (fx.windScale ?? 1) * 0.3; speedMul = 1.06; spec.backspinRpm *= 0.55; break;
       case 'dragon': spec.topspin = true; spec.backspinRpm = 2600; spec.launchDeg -= 2; break;
       case 'ice': spec.backspinRpm *= 2.6; spec.launchDeg += 5; speedMul = 1.04; break;
-      case 'cycloneL': side = -240; break;
-      case 'cycloneR': side = 240; break;
+      case 'cycloneL': side = -240 * am.curve; break;
+      case 'cycloneR': side = 240 * am.curve; break;
       case 'swallow': spec.launchDeg *= 0.42; spec.backspinRpm *= 0.45; speedMul = 1.03; break;
       case 'starfall': spec.launchDeg += 24; speedMul = 1.16; break;
       case 'fish': spec.launchDeg = Math.max(5, spec.launchDeg - 5); fx.waterSkip = true; break;
@@ -224,17 +242,22 @@ export function planShot(sp: ShotParams): ShotPlan {
   if (!putt && !sp.skill && sp.spinCmd && SPIN_RULE.lies.includes(Mat[li.mat]) && gradeAtLeast(grade, sp.easy ? SPIN_RULE.easyGrade : SPIN_RULE.grade)) {
     spinShot = matchSpinShot(sp.spinCmd, pt);
   }
-  spec.sideSpin = side * (0.8 + ch.stats.curve * 0.04);
+  spec.sideSpin = side;   // 時機誤差造成的側旋不受曲球能力放大（曲球能力只影響刻意的曲球）
   // 初速以「未加擊球點」的球路校正（擊球點只改變旋轉與仰角，因此前旋滾得更遠、後旋停得更快）
   const key = `${club.id}|${spec.launchDeg.toFixed(1)}|${Math.round(spec.backspinRpm)}|${spec.topspin ? 1 : 0}|${putt}`;
   const baseSpec = { ...spec, sideSpin: 0 };
-  const speed = speedForDistance(key, baseSpec, dist, putt) * speedMul;
+  let speed = speedForDistance(key, baseSpec, dist, putt) * speedMul;
+  if (ch.id === 'ruri' && wood && grade === 'PERFECT') speed *= 1 + TALENTS.ruri.value;                                         // 琉璃：疾風加速
   const ls: LaunchSpec = { ...spec, launchDeg: spec.launchDeg + li.launchAdj };
   if (spinR > 0) {
     const a = Math.atan2(pt.y, pt.x);
-    const eff = spinR * li.spinF * (spinShot ? SPIN.shotBoost : 1);
-    const sx = Math.cos(a) * eff, sy = Math.sin(a) * eff;
-    const curveK = SPIN.statBase + ch.stats.curve * SPIN.statK, spinK = SPIN.statBase + ch.stats.spin * SPIN.statK;
+    let eff = spinR * li.spinF * (spinShot ? SPIN.shotBoost : 1);
+    if (ch.id === 'shalin' && spinShot?.kind === 'compound') eff *= 1 + TALENTS.shalin.value;                                      // 夏琳：海風舞步
+    const sx = Math.cos(a) * eff;
+    let sy = Math.sin(a) * eff;
+    if (ch.id === 'yukine' && spinShot && sy < 0) sy *= 1 + TALENTS.yukine.value;                                                // 雪音：冰晶凝止
+    if (ch.id === 'shota' && spinShot && sy > 0) fx.rollMul = 1 + TALENTS.shota.value;                                            // 翔太：熱血衝鋒
+    const curveK = am.curve, spinK = am.spin;
     ls.sideSpin = (ls.sideSpin || 0) + sx * SPIN.sideRadMax * curveK;
     if (sy < 0) {
       if (ls.topspin) ls.backspinRpm *= Math.max(0, 1 + sy * spinK);

@@ -1,3 +1,4 @@
+import { CHAR_BASE, PROG, acctNeed, newCharProg, sanitizeAllChars, titleForLevel, type AcctProg, type CharProg } from './data/progression';
 // 本機存檔：IndexedDB（sg-local / kv）為主，localStorage 為後備
 // - 每個身分一個存檔槽：'guest'（本裝置訪客）、'acct:<uid>'（正式帳號），不同 UID 分開保存、不自動合併
 // - 事件驅動寫入：一般變更 600ms 防抖；交易、獎勵、結算 writeSave(s, true) 立即寫入；切到背景時強制寫入
@@ -11,6 +12,15 @@ export interface SaveData {
   settings: { quality: 'auto' | 'saver' | 'balanced' | 'high'; perfPanel: boolean; sfx: number; bgm: number; shortFx: boolean; haptics: boolean; showAim: boolean; easy: boolean; cpuLevel?: string };
   /** 預留：教學完成狀態、已解鎖球場、服裝、球桿（尚未開發的系統只保留欄位） */
   tutorial?: Record<string, boolean>; courses?: string[]; outfits?: string[]; clubs?: string[];
+  /** V4.0 成長系統：level／exp 為帳號等級（1～1000）；十二名角色各自的等級、經驗、配點 */
+  chars: Record<string, CharProg>;
+  account: AcctProg;
+  progVer: number;                                   // 1＝已完成 V4.0 遷移（只執行一次）
+  legacyV3?: { level: number; exp: number; at: number };   // 遷移前的舊帳號等級（備份）
+  practice?: { day: string; exp: number };            // 練習場每日經驗上限計數
+  /** 擊球點（玩家自己改變前一直保留）、快速開始記憶的最後模式 */
+  spin?: { x: number; y: number };
+  lastMode?: { kind: 'practice' | 'solo' | 'cpu' | 'online'; level?: string; cpuId?: string };
 }
 export interface SaveMeta { slot: string; uid: string | null; rev: number; dirty: boolean; updatedAt: number; syncedAt: number }
 const LEGACY_KEY = 'skygolf_save';
@@ -22,6 +32,9 @@ export const defaultSave = (): SaveData => ({
   stats: { rounds: 0, holes: 0, perfect: 0, shots: 0, holeInOne: 0, best: {}, longest: 0 },
   settings: { quality: 'auto', perfPanel: false, sfx: 0.8, bgm: 0.5, shortFx: false, haptics: true, showAim: true, easy: false },
   tutorial: {}, courses: ['bihai'],
+  chars: Object.fromEntries(Object.keys(CHAR_BASE).map(id => [id, newCharProg()])),
+  account: { title: titleForLevel(1), ach: [] }, progVer: 1,
+  lastMode: { kind: 'practice' },                    // 第一次登入：快速開始預設為練習場
 });
 
 /** 任何來源（舊版、雲端、匯入）的資料都經過這裡補齊欄位與修正型別 */
@@ -37,8 +50,20 @@ export function normalizeSave(d: any): SaveData {
   out.charId = alias[out.charId] || out.charId;
   out.lineup = (Array.isArray(d.lineup) ? d.lineup : [out.charId]).map((x: string) => alias[x] || x).filter((x: string, i: number, a: string[]) => a.indexOf(x) === i).slice(0, 3);
   if (out.lineup[0] !== out.charId) out.lineup = [out.charId, ...out.lineup.filter(x => x !== out.charId)].slice(0, 3);
-  out.coins = Math.max(0, Math.floor(+out.coins || 0)); out.level = Math.min(100, Math.max(1, Math.floor(+out.level || 1))); out.exp = Math.max(0, Math.floor(+out.exp || 0));
-  out.v = 2;
+  out.coins = Math.max(0, Math.floor(+out.coins || 0)); out.level = Math.min(PROG.acctMaxLevel, Math.max(1, Math.floor(+out.level || 1))); out.exp = Math.max(0, Math.floor(+out.exp || 0));
+  // V4.0 遷移（只執行一次）：舊帳號等級保留為帳號等級、經驗截至下一級門檻以內；十二名角色建立 Lv.1 養成資料（能力改用 22 點內定能力）
+  if (d.progVer !== 1) {
+    out.legacyV3 = { level: out.level, exp: out.exp, at: Date.now() };
+    out.progVer = 1;
+  }
+  const chars = sanitizeAllChars(d.chars);
+  for (const id of Object.keys(CHAR_BASE)) chars[id] ??= newCharProg();
+  out.chars = chars;
+  if (out.exp >= acctNeed(out.level)) out.exp = out.level >= PROG.acctMaxLevel ? 0 : acctNeed(out.level) - 1;
+  out.account = { title: titleForLevel(out.level), ach: Array.isArray(d.account?.ach) ? d.account.ach.filter((x: any) => typeof x === 'string') : [] };
+  if (d.spin && Number.isFinite(d.spin.x) && Number.isFinite(d.spin.y)) { const r = Math.hypot(d.spin.x, d.spin.y); out.spin = r > 1 ? { x: d.spin.x / r, y: d.spin.y / r } : { x: d.spin.x, y: d.spin.y }; } else delete out.spin;
+  if (!out.lastMode || !['practice', 'solo', 'cpu', 'online'].includes(out.lastMode.kind)) out.lastMode = { kind: 'practice' };
+  out.v = 3;
   return out;
 }
 
@@ -101,6 +126,8 @@ export async function initSaves(): Promise<SaveData> {
     rec = { data: normalizeSave(legacy), meta: { slot, uid: null, rev: 0, dirty: !!legacy, updatedAt: Date.now(), syncedAt: 0 } };
     if (legacy) await writeRec(slot, rec);
   }
+  // V4.0 遷移前備份舊資料（每個存檔槽只備份一次）
+  if ((rec.data as any)?.progVer !== 1 && !(await idbGet('backup-v3:' + slot))) await idbSet('backup-v3:' + slot, rec.data);
   rec.data = normalizeSave(rec.data);
   store.slot = slot; store.meta = rec.meta; store.data = rec.data;
   return rec.data;
@@ -174,6 +201,7 @@ export async function resetGuestSlot() {
 }
 export const deviceId = (() => { try { let d = localStorage.getItem('sg-device'); if (!d) { d = crypto.randomUUID(); localStorage.setItem('sg-device', d); } return d; } catch { return 'unknown'; } })();
 
-export const expToNext = (lv: number) => 100 + lv * 40;
+/** 帳號升級所需經驗（V4.0：帳號 Lv.1～1000） */
+export const expToNext = (lv: number) => acctNeed(lv);
 export const TITLES = ['新手球員', '見習球手', '業餘球手', '進階球手', '精英球手', '職業球手', '大師球手', '傳奇球手', '飛天球王'];
-export const titleFor = (lv: number) => TITLES[Math.min(TITLES.length - 1, Math.floor((lv - 1) / 12))];
+export const titleFor = (lv: number) => titleForLevel(lv);

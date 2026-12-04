@@ -32,7 +32,7 @@ serve('sg-shot', async ({ body, sb, uid }) => {
     const hole = holeOf(rsv.course_id, rsv.hole_idx);
     const inp = rsv.input as ShotInput;                    // 以預留時記錄的輸入為準（重送不可改變輸入）
     // 權威狀態：擊球前桿數、標準桿、比賽統計（GP、連續優異擊球、比賽內能量）皆取自資料庫，不採用客戶端數值
-    const o = resolveShot(hole, rsv.char_id, rsv.start_pos, inp, rsv.wind, { strokes: rsv.strokes, par: rsv.par, stats: rsv.stats, holeGp: rsv.gp });
+    const o = resolveShot(hole, rsv.char_id, rsv.start_pos, inp, rsv.wind, { strokes: rsv.strokes, par: rsv.par, stats: rsv.stats, holeGp: rsv.gp, ability: rsv.ability });
     const strokes = rsv.strokes + o.strokesAdded;
     // 只回傳客戶端播放需要的資料：軌跡取樣點、事件、結束狀態（不傳整個 hole）
     outcome = {

@@ -8,6 +8,7 @@ import { buildSelect } from './ui/select';
 import { loadCourse } from './game/course';
 import type { Round, HoleResult, VersusConfig, VersusResult, CpuLevel } from './game/round';
 import { GP } from './data/balance';
+import { PROG, LEVELUP_ART, charNeed, rankArt, acctTier, computeMatchExp, applyMatchExp, type ExpMode, type MatchExp, type GrantResult } from './data/progression';
 // 電腦程度名稱（與 round.ts 的 CPU_LEVEL 一致；此處不靜態匯入 round 以保留分包載入）
 const CPU_LEVEL_NAME = (l: CpuLevel | 'online') => ({ easy: '簡單', normal: '普通', hard: '困難', online: '線上' })[l];
 import type { OnlineRoom, Snapshot } from './net/online';
@@ -166,8 +167,8 @@ function handleNotice(n: import('./net/auth').Notice) {
 }
 
 // ---------- 選角（V3.3 動態人物、最多三人順位展示） ----------
-function showSelect() {
-  lastScreen = showSelect;
+function showSelect(focusId?: string, train = false) {
+  lastScreen = () => showSelect();
   let sel: ReturnType<typeof buildSelect> | null = null;
   const spots: Spot[] = [];
   CHARACTERS.forEach((c, i) => spots.push({ id: 'c' + i, label: c.name, on: () => sel?.choose(c.id) }));
@@ -186,7 +187,10 @@ function showSelect() {
   const nameBox = overlayLabel(st, v, 'oName', '', 'namebox');
   const input = document.createElement('input'); input.maxLength = 10; input.value = save.name; nameBox.appendChild(input);
   sel = buildSelect({
-    st, W: v.w, H: v.h, lineup: save.lineup || [save.charId], focus: save.charId,
+    st, W: v.w, H: v.h, lineup: save.lineup || [save.charId], focus: focusId || save.charId,
+    progOf: (id) => save.chars?.[id],
+    onTrain: (id, p) => { save.chars[id] = p; writeSave(save, true); void authMod?.sync('train'); toast('能力培養完成，已寫入存檔', 2200); },
+    openTrain: train && focusId ? focusId : undefined,
     toast, reduceFx: save.settings.shortFx,
     sfx: { tick: (hi) => A.sfxTick(hi), chime: (f, s, p) => A.chime(f, s, p) },
     onConfirm: (lineup) => {
@@ -206,7 +210,14 @@ function randName() {
 // ---------- 大廳 ----------
 function showLobby() {
   disposeRound();
-  const play = () => startHole();   // 快速開始＝訓練模式（單人）
+  // 快速開始（V4.0）：記憶玩家最後玩的模式；首次登入的帳號預設為練習場
+  const play = () => {
+    const lm = save.lastMode || { kind: 'practice' };
+    if (lm.kind === 'solo') startHole();
+    else if (lm.kind === 'cpu' && lm.cpuId && CHARACTERS.some(c => c.id === lm.cpuId && c.artReady)) startHole(false, { cpuId: lm.cpuId, level: (lm.level as CpuLevel) || 'normal' });
+    else if (lm.kind === 'online') { toast('上次遊玩：線上對戰', 1500); showVersusMenu(); }
+    else startHole(true);
+  };
   lastScreen = showLobby;
   bgm.play('hall');
   void flushSave(); void authMod?.sync('lobby');   // 返回大廳：寫入本機存檔、正式帳號同步雲端
@@ -327,10 +338,11 @@ function showRecords() {
   const best = s.best['bihai-1'];
   modal('個人紀錄', `<div class="stats">
     <div><span>玩家</span><b>${save.name}</b></div><div><span>稱號</span><b>${titleFor(save.level)}</b></div>
-    <div><span>等級</span><b>Lv.${save.level}</b></div><div><span>金幣</span><b>${save.coins.toLocaleString()}</b></div>
+    <div><span>帳號等級</span><b>Lv.${save.level} / ${PROG.acctMaxLevel}</b></div><div><span>金幣</span><b>${save.coins.toLocaleString()}</b></div>
     <div><span>完成球洞</span><b>${s.holes}</b></div><div><span>總擊球</span><b>${s.shots}</b></div>
     <div><span>完美擊球率</span><b>${s.shots ? (s.perfect / s.shots * 100).toFixed(1) : 0}%</b></div><div><span>一桿進洞</span><b>${s.holeInOne}</b></div>
-    <div><span>碧海晴灣 H1 最佳</span><b>${best ? best + ' 桿' : '—'}</b></div><div><span>最遠開球</span><b>${s.longest ? (s.longest * 1.0936).toFixed(0) + ' yd' : '—'}</b></div></div>`);
+    <div><span>碧海晴灣 H1 最佳</span><b>${best ? best + ' 桿' : '—'}</b></div><div><span>最遠開球</span><b>${s.longest ? (s.longest * 1.0936).toFixed(0) + ' yd' : '—'}</b></div>
+    ${CHARACTERS.map(c => { const p = save.chars[c.id]; return `<div><span>${c.name}</span><b>Lv.${p?.level ?? 1}${p?.unspent ? `（可分配 ${p.unspent}）` : ''}・${p?.holes ?? 0} 洞</b></div>`; }).join('')}</div>`);
 }
 
 // ---------- 對戰電腦選單 ----------
@@ -375,6 +387,9 @@ let lastMode: { practice: boolean; vs?: VersusConfig } = { practice: false };
 async function startHole(practice = false, vs?: VersusConfig, online?: OnlineRoom) {
   disposeRound();
   lastMode = { practice, vs };
+  // 記憶最後遊玩的模式（快速開始使用；存於存檔，正式帳號會隨存檔同步）
+  save.lastMode = online ? { kind: 'online' } : vs ? { kind: 'cpu', level: vs.level, cpuId: vs.cpuId } : practice ? { kind: 'practice' } : { kind: 'solo' };
+  writeSave(save);
   // 練習場（碧海晴灣）播放 bay；其他比賽不播背景音樂（保留擊球音效清晰）
   if (practice) { bgm.prefetch('bay'); bgm.play('bay'); } else bgm.stop();
   const title = online ? `線上對戰：房間 ${online.snap!.room.code}` : vs ? `對戰電腦：${charById(vs.cpuId).name}（${CPU_LEVEL_NAME(vs.level)}）` : practice ? '練習場' : '訓練模式';
@@ -424,10 +439,17 @@ function showResult(r: HoleResult) {
   // 技巧獎金 GP 依經濟系統轉換金幣（每 10 GP＝1 金幣，上限 300）；線上對戰的轉換由伺服器確認後發放
   const gpCoins = isOnline ? 0 : Math.min(GP.coinCapPerMatch, Math.floor((r.stats?.gp || 0) * GP.coinPerGp));
   coins += gpCoins;
-  const exp = 40 + Math.max(0, -diff) * 30 + r.perfects * 5 + (diff <= 0 ? 20 : 0);
-  save.coins += coins; save.exp += exp;
-  let up = 0;
-  while (save.exp >= expToNext(save.level) && save.level < 100) { save.exp -= expToNext(save.level); save.level++; up++; }
+  // V4.0 成長：單人 70%、對戰電腦 80%（本機依正式擊球事件計算）；線上 100% 由伺服器計算後發放；練習場在每桿即時發放
+  const mode: ExpMode = isOnline ? 'online' : vsr ? 'cpu' : lastMode.practice ? 'training' : 'solo';
+  let gx: MatchExp | null = null, levels: GrantResult | null = null;
+  if (mode === 'solo' || mode === 'cpu') {
+    gx = computeMatchExp({ mode, holes: [{ completed: r.holed, shots: r.shotLog }] });
+    const played = [...new Set(r.shotLog.map(x => x.charId))];
+    levels = applyMatchExp(save, gx, Object.fromEntries(played.map(id => [id, r.holed ? 1 : 0])), played);
+  }
+  const exp = gx?.account ?? 0;
+  const up = levels ? levels.account.to - levels.account.from : 0;
+  save.coins += coins;
   save.stats.holes++; save.stats.rounds++;
   if (r.holeInOne) save.stats.holeInOne++;
   if (r.longest > save.stats.longest) save.stats.longest = r.longest;
@@ -437,8 +459,13 @@ function showResult(r: HoleResult) {
   writeSave(save, true);
   const firstMatch = save.stats.holes === 1;
   void authMod?.sync('result');
-  if (matchId && authMod) authMod.claimOnlineReward(matchId).then(c => { if (c && c.granted > 0) toast(`伺服器已確認對戰結果與技巧獎金：獲得 ${c.granted} 金幣`, 3500); });
-  if (vsr) { showVersusResult(r, vsr, { coins, exp, up, gpCoins, isOnline }); return; }
+  if (matchId && authMod) authMod.claimOnlineReward(matchId).then(c => {
+    if (!c) { setGrowth(null, null, '伺服器暫時無法確認經驗，稍後回到大廳會重新同步'); return; }
+    if (c.granted > 0) toast(`伺服器已確認對戰結果與技巧獎金：獲得 ${c.granted} 金幣`, 3500);
+    setGrowth(c.grant?.exp || null, c.levels || null, c.grant?.exp ? '' : c.grant ? '本場不計經驗（中止或中途離開）' : '');
+    if (c.levels) showLevelUps(c.levels);
+  });
+  if (vsr) { showVersusResult(r, vsr, { coins, exp, up, gpCoins, isOnline, gx, levels }); if (levels) showLevelUps(levels); return; }
   const cls = r.name === 'GIVE UP' ? 'over' : r.holeInOne ? 'hio' : diff < 0 ? 'under' : diff === 0 ? 'par' : 'over';
   const need = expToNext(save.level);
   const ov = el('div', 'overlay result', app);
@@ -459,9 +486,10 @@ function showResult(r: HoleResult) {
       ${gpCoins ? `<div class="res-gpconv">技巧獎金轉換 +${gpCoins} 金幣</div>` : ''}
       <div class="res-rewards">
         <div class="rw coin"><i></i><span>金幣</span><b data-to="${coins}">+0</b></div>
-        <div class="rw exp"><i></i><span>經驗值</span><b data-to="${exp}">+0</b></div>
+        <div class="rw exp"><i></i><span>帳號經驗</span><b data-to="${exp}">+0</b></div>
       </div>
-      <div class="res-level"><span class="lv">Lv.${save.level}${up ? '<em>LEVEL UP!</em>' : ''}</span><div class="lvbar"><i style="width:${save.exp / need * 100}%"></i></div><small>${save.exp} / ${need}</small></div>
+      <div class="res-level"><span class="lv">帳號 Lv.${save.level}${up ? '<em>LEVEL UP!</em>' : ''}</span><div class="lvbar"><i style="width:${save.exp / need * 100}%"></i></div><small>${save.exp} / ${need}</small></div>
+      <details class="res-growth" open data-growth>${growthHtml(gx, levels, isOnline ? '伺服器確認中…' : '')}</details>
       <div class="res-btns"><button class="rb again" id="again">再打一次</button><button class="rb lobby" id="lobby">返回大廳</button></div>
       ${firstMatch && authMod?.acct.kind !== 'account' && ONLINE_READY ? '<div class="res-bind"><span>綁定電子信箱，即可在更換手機或清除瀏覽器資料後恢復遊戲進度。</span><b id="bindhint">綁定帳號</b></div>' : ''}
     </div></div>`;
@@ -473,10 +501,63 @@ function showResult(r: HoleResult) {
   ov.querySelector('#again')!.addEventListener('pointerup', () => startHole(lastMode.practice, lastMode.vs));
   ov.querySelector('#lobby')!.addEventListener('pointerup', () => showLobby());
   ov.querySelector('#bindhint')?.addEventListener('pointerup', () => openAccountUI('register'));
+  if (levels) showLevelUps(levels);
+}
+
+// ---------- V4.0 角色成長：結算成長區與升級演出 ----------
+/** 結算成長資訊：本場帳號經驗、帳號等級變化、各出戰角色經驗（基礎／技巧）、等級變化、新取得能力點數、名次倍率 */
+function growthHtml(gx: MatchExp | null, lv: GrantResult | null, note = '') {
+  if (!gx) return `<summary>角色成長</summary><div class="gr-note">${note || '本模式不計比賽經驗（練習場依每桿發放）'}</div>`;
+  const rank = ['1st', '2nd', '3rd'];
+  const rows = Object.entries(gx.perChar).map(([id, v], i) => {
+    const c = charById(id), l = lv?.chars[id], cp = save.chars?.[id];
+    const L = cp?.level ?? l?.to ?? 1, maxed = L >= PROG.charMaxLevel, need = charNeed(L), ex = cp?.exp ?? 0;
+    const up = !!l && l.to > l.from;
+    return `<div class="gr-row" style="--cc:${c.color}"><div class="gr-av"><img src="${c.avatar}" alt=""><i>${rank[i] ?? ''}</i><b>${c.name}</b></div>
+      <div class="gr-mid"><div class="gr-lv">${l ? `Lv.${l.from}${up ? `<i>»»</i><em>Lv.${l.to}</em>` : '<small>（未升級）</small>'}` : `Lv.${L}`}<span>${maxed ? '已滿級' : `+${v.total.toLocaleString()} EXP`}</span></div>
+        <div class="gr-bar"><i style="width:${maxed ? 100 : ex / need * 100}%"></i><small>${maxed ? 'MAX' : `${ex.toLocaleString()} / ${need.toLocaleString()}`}</small></div></div>
+      ${l?.points ? `<div class="gr-pt"><small>獲得能力點數</small><b>+${l.points}<u>PT</u></b></div>` : ''}</div>`;
+  }).join('');
+  const bonus = gx.total - Math.round(gx.base + gx.skill);
+  const aL = save.level, aNeed = expToNext(aL), aUp = lv && lv.account.to > lv.account.from;
+  return `<summary>角色成長　<b>+${gx.account.toLocaleString()} EXP</b>${aUp ? `　帳號 Lv.${lv!.account.from} → ${lv!.account.to}` : ''}</summary>
+    <div class="gr-grid"><div class="gr-chars"><h5>出戰角色經驗成長</h5>${rows}</div>
+    <div class="gr-side"><h5>經驗獲得明細</h5><ul class="gr-det">
+      <li><span>比賽基礎經驗</span><b>+${Math.round(gx.base).toLocaleString()}</b></li>
+      <li><span>技巧額外經驗</span><b>+${gx.skill.toLocaleString()}</b></li>
+      ${bonus > 0 ? `<li><span>${gx.multLabel || '名次加成'}</span><b>+${bonus.toLocaleString()}</b></li>` : ''}
+      <li class="sum"><span>總獲得角色經驗</span><b>+${gx.total.toLocaleString()}</b></li></ul>
+      <h5>帳號經驗獲得</h5><div class="gr-acct"><img src="${rankArt(acctTier(aL))}" alt=""><div><div class="gr-lv"><small>${titleFor(aL)}</small> ${aUp ? `Lv.${lv!.account.from}<i>»»</i><em>Lv.${lv!.account.to}</em>` : `Lv.${aL}`}<span>+${gx.account.toLocaleString()} EXP</span></div>
+        <div class="gr-bar"><i style="width:${aL >= PROG.acctMaxLevel ? 100 : save.exp / aNeed * 100}%"></i><small>${save.exp.toLocaleString()} / ${aNeed.toLocaleString()}</small></div></div></div></div></div>`;
+}
+function setGrowth(gx: MatchExp | null, lv: GrantResult | null, note: string) {
+  document.querySelectorAll<HTMLElement>('[data-growth]').forEach(e => { e.innerHTML = growthHtml(gx, lv, note); });
+}
+/** LEVEL UP 演出：結算畫面出現後依序顯示（不打斷擊球或回合）；支援一次跨越多級 */
+function showLevelUps(lv: GrantResult) {
+  const ups = Object.entries(lv.chars).filter(([, v]) => v.to > v.from);
+  if (!ups.length) return;
+  let i = 0;
+  const next = () => {
+    if (i >= ups.length) return;
+    const [id, v] = ups[i++], c = charById(id), cp = save.chars[id];
+    const ov = el('div', 'overlay lvup', app);
+    ov.innerHTML = `<div class="lvup-art"><img src="${LEVELUP_ART}" alt="LEVEL UP 角色升級成功">
+        <div class="p1">Lv.${v.from}<i>»»</i><b>Lv.${v.to}</b></div><div class="p2">+${v.points}<small>PT</small></div></div>
+      <div class="lvup-info" style="--cc:${c.color}"><div class="who"><img src="${c.avatar}" alt=""><span>${c.name}　剩餘可分配點數 <b>${cp?.unspent ?? v.points}</b></span></div>
+      <div class="lvup-btns"><button class="rb lobby" data-a="ok">確定</button><button class="rb again" data-a="train">前往培養</button></div></div>`;
+    ov.addEventListener('pointerup', (e) => {
+      const a = (e.target as HTMLElement).closest('[data-a]') as HTMLElement | null; if (!a) return;
+      ov.remove();
+      if (a.dataset.a === 'train') { disposeRound(); showSelect(id, true); return; }
+      next();
+    });
+  };
+  setTimeout(next, 1200);
 }
 
 /** 對戰結算（第六批 E06 版面參考）：雙方角色立繪、名稱、桿數、技巧獎金與統計全部動態填入 */
-function showVersusResult(r: HoleResult, v: VersusResult, rw: { coins: number; exp: number; up: number; gpCoins: number; isOnline: boolean }) {
+function showVersusResult(r: HoleResult, v: VersusResult, rw: { coins: number; exp: number; up: number; gpCoins: number; isOnline: boolean; gx: MatchExp | null; levels: GrantResult | null }) {
   const me = r.stats, op = v.cpuStats;
   const myName = v.myName || save.name || '玩家';
   const opName = v.level === 'online' ? v.cpuName : `電腦・${v.cpuName}`;
@@ -523,7 +604,8 @@ function showVersusResult(r: HoleResult, v: VersusResult, rw: { coins: number; e
       ${side('op', opName, v.cpuCharId, score(v.cpuStrokes, v.cpuResult), v.cpuResult === 'GIVE UP' ? '棄權' : v.cpuResult, op.gp, opOutcome)}
     </div>
     <div class="vsr-reason"><i>🏆</i>${reason}</div>
-    <div class="vsr-rw"><span>金幣 <b>+${rw.coins.toLocaleString()}</b></span>${rw.gpCoins ? `<span>（含技巧獎金轉換 +${rw.gpCoins}）</span>` : rw.isOnline ? '<span>勝負獎勵與技巧獎金轉換由伺服器確認後發放</span>' : ''}<span>經驗值 <b>+${rw.exp}</b></span><span>Lv.${save.level}${rw.up ? ' <em>LEVEL UP!</em>' : ''}</span></div>
+    <div class="vsr-rw"><span>金幣 <b>+${rw.coins.toLocaleString()}</b></span>${rw.gpCoins ? `<span>（含技巧獎金轉換 +${rw.gpCoins}）</span>` : rw.isOnline ? '<span>勝負獎勵與技巧獎金轉換由伺服器確認後發放</span>' : ''}${rw.isOnline ? '' : `<span>帳號經驗 <b>+${rw.exp}</b></span>`}<span>帳號 Lv.${save.level}${rw.up ? ' <em>LEVEL UP!</em>' : ''}</span></div>
+    <details class="res-growth" data-growth>${growthHtml(rw.gx, rw.levels, rw.isOnline ? '伺服器確認中…' : '')}</details>
     <div class="vsr-btns">
       <button class="vb lobby" id="v-lobby"><i>⌂</i>返回大廳</button>
       <button class="vb replay off" id="v-replay" aria-disabled="true"><i>▶</i>觀看回放<small>尚未開放</small></button>

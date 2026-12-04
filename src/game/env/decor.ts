@@ -1,9 +1,9 @@
 // 碧海晴灣 第1洞 美術配置：將 12 張環境原畫切割後的物件，依俯視設計圖（ref 10）與實機參考（ref 11/12）擺放到 3D 場景
 // 分層：① 近景植栽（發球台花園、長草區群聚、果嶺周邊、樹下） ② 具碰撞椰子樹 ③ 海岸岩石/海蝕柱/拱門/瀑布崖
 // ④ 建築地標（涼亭、燈塔、會館、風車、碼頭…） ⑤ 遠景浮空島 ⑥ 動態物件（帆船、飛空艇、熱氣球、海鷗、海豚、蝴蝶）
-import { Scene, Vector3, Color3 } from '../bjs';
+import { Scene, Vector3, Color3, Mesh } from '../bjs';
 import { Hole, Mat, mulberry32 } from '../course';
-import { EnvSprites, EnvIndex } from './sprites';
+import { EnvSprites, EnvIndex, type FlapOpts } from './sprites';
 
 const PALM_SPRITE = ['palm_big', 'palm_curved', 'palm_short'];
 const BUSHES = ['hibiscus_bush', 'plumeria_bush', 'fern', 'cordyline'];
@@ -143,7 +143,8 @@ export function buildDecor(scene: Scene, hole: Hole, index: EnvIndex, fogColor: 
   S.addDynamic('anim', 'airship_small', new Vector3(0, 90, 0), 14, (m, t) => { const a = t * 0.03 + 4; m.position.set(-140 + Math.sin(a) * 260, 90 + Math.sin(t * 0.4) * 3, 300 + Math.cos(a) * 260); }, 0.7);
   ([['balloon_rainbow', -160, 70, 260], ['balloon_heart', 140, 85, 120], ['balloon_check', 60, 105, 520]] as [string, number, number, number][])
     .forEach(([n, x, y, z], i) => S.addDynamic('anim', n, new Vector3(x, y, z), 16, (m, t, b) => { m.position.y = b.y + Math.sin(t * 0.25 + i * 2) * 4; m.position.x = b.x + Math.sin(t * 0.05 + i) * 12; }, 0.6));
-  for (let i = 0; i < 5; i++) S.addDynamic('anim', 'gull', new Vector3(-20 + i * 14, 26 + i * 3, 120 + i * 60), 2.2, (m, t, b) => {
+  // 海鷗：拍翅與滑翔交替（翅膀在身體上方，分界約在圖片高度 42%）
+  for (let i = 0; i < 5; i++) S.addFlyer('anim', 'gull', new Vector3(-20 + i * 14, 26 + i * 3, 120 + i * 60), 2.2, { pivot: 0.42, fold: 0.85, hz: 2.2 + i * 0.15, glide: 0.6 }, (m, t, b) => {
     const a = t * (0.22 + i * 0.03) + i * 1.3; m.position.set(b.x + Math.sin(a) * 38, b.y + Math.sin(t * 1.4 + i) * 2, b.z + Math.cos(a) * 38);
     m.scaling.x = Math.abs(m.scaling.x) * (Math.cos(a) > 0 ? 1 : -1);
   });
@@ -160,12 +161,24 @@ export function buildDecor(scene: Scene, hole: Hole, index: EnvIndex, fogColor: 
     ['butterfly_blue', G.center[0] + 22, 1.6, G.center[1] - 18, 0.45], ['butterfly_pink', G.center[0] - 20, 1.5, G.center[1] + 4, 0.4],
     ['parrot_a', -34, 11, 60, 1.1], ['parrot_b', 30, 13, 140, 0.9], ['parrot_c', -50, 12, 230, 1.0],
   ];
-  flyers.forEach(([n, x, y, z, h], i) => { let sx0 = 0; S.addDynamic('anim', n, new Vector3(x, Y(x, z) + y, z), h, (m, t, b) => {
-    if (!sx0) sx0 = m.scaling.x;
-    const big = n.startsWith('parrot'), R = big ? 18 : 2.4, a = t * (big ? 0.35 : 0.9) + i * 2.1;
-    m.position.set(b.x + Math.sin(a) * R + Math.sin(t * 3.1 + i) * 0.3, b.y + Math.sin(t * (big ? 0.8 : 4.2) + i) * (big ? 1.5 : 0.35), b.z + Math.cos(a * 0.8) * R);
-    if (!big) m.scaling.x = sx0 * (0.55 + 0.45 * Math.abs(Math.sin(t * 11 + i))); // 拍翅
-  }); });
+  // 鸚鵡：依各自姿勢設定翅膀分界（parrot_c 翅膀垂在身體下方，只做小幅擺動避免折到身體）
+  const PARROT_FLAP: Record<string, FlapOpts> = {
+    parrot_a: { pivot: 0.40, fold: 0.85, hz: 3.2 },
+    parrot_b: { pivot: 0.46, fold: 0.85, hz: 3.6 },
+    parrot_c: { pivot: 0.62, side: -1, fold: 0.5, hz: 3.0 },
+  };
+  flyers.forEach(([n, x, y, z, h], i) => {
+    let sx0 = 0;
+    const big = n.startsWith('parrot');
+    const move = (m: Mesh, t: number, b: Vector3) => {
+      if (!sx0) sx0 = m.scaling.x;
+      const R = big ? 18 : 2.4, a = t * (big ? 0.35 : 0.9) + i * 2.1;
+      m.position.set(b.x + Math.sin(a) * R + Math.sin(t * 3.1 + i) * 0.3, b.y + Math.sin(t * (big ? 0.8 : 4.2) + i) * (big ? 1.5 : 0.35), b.z + Math.cos(a * 0.8) * R);
+      if (!big) m.scaling.x = sx0 * (0.55 + 0.45 * Math.abs(Math.sin(t * 11 + i))); // 蝴蝶拍翅
+    };
+    if (big) S.addFlyer('anim', n, new Vector3(x, Y(x, z) + y, z), h, PARROT_FLAP[n], move);
+    else S.addDynamic('anim', n, new Vector3(x, Y(x, z) + y, z), h, move);
+  });
 
   // 飄落花瓣、落葉：在發球台與果嶺上方隨風緩慢飄移、循環
   const drift: [string, number, number][] = [['petals', -6, 6], ['leaves', 8, 18], ['petals', G.center[0] + 6, G.center[1] - 10], ['leaves', G.center[0] - 10, G.center[1] + 6]];

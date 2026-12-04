@@ -5,7 +5,8 @@
 import { Hole, Mat } from './course';
 import { R, simulate, type SimResult, type V3 } from './physics';
 import { BAR, planShot, zonesFor, lieInfo, clampSpin, spinStrength, type Grade, type SpinPoint } from './shot';
-import { CLUBS, SKILLS, charById, type ClubDef, type Arrow } from '../data/gameData';
+import { CLUBS, SKILLS, charById, charWithStats, type ClubDef, type Arrow } from '../data/gameData';
+import { abilityMul, TALENT_RULE, type Stat5 } from '../data/progression';
 import { evalShotBonus, accumulate, curvedAround, normStats, type BonusEvent, type MatchStats } from './bonus';
 import { GP, ONLINE_RULE } from '../data/balance';
 
@@ -28,7 +29,7 @@ export interface ShotOutcome {
   bonus: BonusEvent[]; gpAdded: number; stats: MatchStats;   // stats：本桿之後的比賽統計（含 GP、能量、連續優異擊球）
 }
 /** 比賽中的權威狀態（擊球前） */
-export interface ShotState { strokes: number; par: number; stats?: MatchStats | null; holeGp?: number }
+export interface ShotState { strokes: number; par: number; stats?: MatchStats | null; holeGp?: number; ability?: Stat5 | null }
 
 export function clubFor(id: string, puttRange: number): ClubDef | null {
   const c = CLUBS.find(x => x.id === id);
@@ -70,21 +71,23 @@ export function validateInput(inp: ShotInput): string | null {
  */
 export function resolveShot(hole: Hole, charId: string, pos: V3, inp: ShotInput, wind: { dir: number; speed: number }, st?: ShotState): ShotOutcome {
   const club = clubFor(inp.clubId, inp.puttRange)!;
-  const ch = charById(charId);
+  // 線上：角色能力使用開局時鎖定的能力快照（比賽中不可變更）；沒有快照時使用內定能力
+  const ch = charWithStats(charById(charId), st?.ability);
   const putt = club.type === 'putter';
   const li = lieInfo(hole, pos, inp.heading, club);
   const lie = li.mat;
   const over = inp.power > BAR.overStart;
   const pt: SpinPoint = clampSpin({ x: inp.spinX ?? 0, y: inp.spinY ?? 0 });
   const spinR = putt ? 0 : spinStrength(pt);
-  const zones = zonesFor(club, ch, li, over, false, spinR);
   const stats = normStats(st?.stats, ONLINE_RULE.energyStart);
+  const tal = { streak: stats.streak, toGreen: !putt && distToCup(hole, pos) <= club.maxDist * abilityMul(ch.stats).power * TALENT_RULE.senaReach };
+  const zones = zonesFor(club, ch, li, over, false, spinR, tal);
   // 高階球技：指令完全正確、力量 80% 以上、能量足夠（線上以比賽內能量計算）
   let skill = null as (typeof SKILLS)[number] | null;
   const req = inp.skillId ? SKILLS.find(k => k.id === inp.skillId) || null : null;
   const cmd = Array.isArray(inp.cmd) ? inp.cmd : [];
   if (req && !putt && cmd.length === req.cmd.length && cmd.every((c, i) => c === req.cmd[i]) && inp.power >= 80 && stats.energy >= req.cost) skill = req;
-  const plan = planShot({ pos, heading: inp.heading, club, ch, lie, power: inp.power, accOffset: inp.accPos - BAR.center, zones, skill, windFeather: false, li, spin: pt, spinCmd: req ? undefined : cmd });
+  const plan = planShot({ pos, heading: inp.heading, club, ch, lie, power: inp.power, accOffset: inp.accPos - BAR.center, zones, skill, windFeather: false, li, spin: pt, spinCmd: req ? undefined : cmd, tal });
   const w: [number, number] = [Math.sin(wind.dir) * wind.speed, Math.cos(wind.dir) * wind.speed];
   const res = simulate({ pos: [...pos] as V3, vel: plan.vel, spin: plan.spin, wind: w, fx: plan.fx, terrain: hole });
   let final: V3 = [...res.final] as V3, penalty = 0;

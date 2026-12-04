@@ -3,6 +3,18 @@
 // - 右側面板：名稱、介紹、五項能力、專屬球技、球技預覽，隨「查看中」的人物即時更新
 // - 新指令立即中斷舊演出（不累積佇列）；只用 CSS transform/opacity，GPU 合成
 import { CHARACTERS, CharDef, SKILLS } from '../data/gameData';
+import { PROG, STAT_ZH, STAT_EN, TALENTS, baseOf, charNeed, effStats, setAlloc, autoFill, newCharProg, charTier, rankArt, type CharProg, type Stat5 } from '../data/progression';
+
+/** 以選角背景圖本身做切片（重用原圖的能力圖示、標題等），w/h 由元素版位決定，sw/sh 為原圖區域 */
+function bgSprite(el: HTMLElement, sx: number, sy: number, sw: number, sh: number) {
+  el.style.backgroundImage = 'url(art/screens/select_bg.webp)';
+  el.style.backgroundRepeat = 'no-repeat';
+  // 元素寬度（舞台座標）÷ 原圖區域寬度 = 縮放；尺寸以 --px（舞台 1px）計算
+  const w = parseFloat(el.dataset.w || '') || sw, k = w / sw;
+  el.style.backgroundSize = `calc(${1870 * k} * var(--px)) calc(${841 * k} * var(--px))`;
+  void sh;
+  el.style.backgroundPosition = `calc(${-sx * k} * var(--px)) calc(${-sy * k} * var(--px))`;
+}
 
 type Rect = [number, number, number, number];
 export interface SelectCtx {
@@ -12,6 +24,12 @@ export interface SelectCtx {
   toast: (m: string) => void;
   sfx: { tick: (hi?: boolean) => void; chime: (f: number[], step?: number, peak?: number) => void };
   reduceFx: boolean;
+  /** V4.0 角色成長：讀取各角色獨立的成長存檔 */
+  progOf: (id: string) => CharProg | undefined;
+  /** 確認能力培養（已通過 applyAlloc 驗證），由呼叫端寫入存檔並同步 */
+  onTrain: (id: string, p: CharProg) => void;
+  /** 進入選角後直接開啟某角色的能力培養視窗（LEVEL UP 演出的「前往培養」） */
+  openTrain?: string;
 }
 
 // 原始選角圖（1870×841）上的版位
@@ -43,7 +61,7 @@ function preload(c: CharDef) {
 export function buildSelect(ctx: SelectCtx) {
   const { st, W, H } = ctx;
   const pct = (x: number, total: number) => `${x / total * 100}%`;
-  const place = (e: HTMLElement, r: Rect) => { e.style.left = pct(r[0], W); e.style.top = pct(r[1], H); e.style.width = pct(r[2], W); e.style.height = pct(r[3], H); };
+  const place = (e: HTMLElement, r: Rect) => { e.dataset.w = String(r[2]); e.style.left = pct(r[0], W); e.style.top = pct(r[1], H); e.style.width = pct(r[2], W); e.style.height = pct(r[3], H); };
   const mk = (cls: string, parent: HTMLElement = st, html = '') => { const d = document.createElement('div'); d.className = cls; if (html) d.innerHTML = html; parent.appendChild(d); return d; };
   st.classList.add('sel33');
   if (ctx.reduceFx) st.classList.add('reduce-fx');
@@ -119,10 +137,11 @@ export function buildSelect(ctx: SelectCtx) {
   const cursor = mk('sel-cursor');
   const nameplate = mk('sel-plate0', st, '晴羽');   // 晴羽名牌（原圖選中狀態已移除，名稱改由程式顯示）
   { const [x, y] = CARD.haneu; place(nameplate, [x + 12, y + 120, 94, 30]); }
-  const inLine = new Map<string, HTMLElement>();
+  const inLine = new Map<string, HTMLElement>(), lvTags = new Map<string, HTMLElement>();
   CHARACTERS.forEach((c, ci) => {
     const [x, y] = CARD[c.id]; const r: Rect = [x, y, 118, CARD_H[Math.floor(ci / 4)]];
-    const tag = mk('sel-tag'); place(tag, [x + 4, y + 4, 34, 22]); inLine.set(c.id, tag);
+    const tag = mk('sel-tag'); place(tag, [x + 84, y + 4, 30, 20]); inLine.set(c.id, tag);
+    const lv = mk('sel-lvtag'); place(lv, [x + 3, y + 3, 60, 22]); lvTags.set(c.id, lv);
     const dim = mk('sel-dim'); place(dim, r); dim.dataset.g = c.gender;
   });
   function moveCursor(id: string) {
@@ -134,21 +153,41 @@ export function buildSelect(ctx: SelectCtx) {
     for (const [id, t] of inLine) { const i = lineup.indexOf(id); t.textContent = i >= 0 ? RANK[i] : ''; t.className = 'sel-tag' + (i >= 0 ? ' on r' + (i + 1) : ''); }
   }
 
-  // ---------- 右側資料面板 ----------
+  // ---------- 右側資料面板（V4.0：依成長系統版面重排；原圖右側面板由程式面板覆蓋，原圖示以同一張背景圖切片重用） ----------
   const pName = mk('sel-name'); place(pName, [1368, 54, 290, 58]);
-  const pIntro = mk('sel-intro'); place(pIntro, [1378, 120, 330, 98]);
   const pType = mk('sel-type'); place(pType, [1560, 64, 100, 26]);
-  const bars: HTMLElement[] = [], nums: HTMLElement[] = [];
+  const cover = mk('sel-cover'); place(cover, [1349, 112, 372, 570]);
+  // 等級列：等級徽章、Lv.x/99、經驗值、經驗條
+  const pBadge = mk('sel-lvbadge'); place(pBadge, [1366, 116, 52, 52]);
+  const pLv = mk('sel-lv'); place(pLv, [1422, 116, 150, 44]);
+  const pExpT = mk('sel-expt'); place(pExpT, [1560, 120, 150, 40]);
+  const pExpBar = mk('sel-expbar'); place(pExpBar, [1374, 168, 334, 12]);
+  const pExpFill = mk('', pExpBar);
+  // 能力值：標題、總計、五項能力（上限 30）
+  const pStatHead = mk('sel-stathead'); place(pStatHead, [1368, 188, 342, 28]);
+  const statBox = mk('sel-statbox'); place(statBox, [1364, 218, 350, 140]);
+  const bars: HTMLElement[] = [], nums: HTMLElement[] = [], allocBars: HTMLElement[] = [];
   STAT_KEYS.forEach(([, col], i) => {
-    const y = 232 + i * 27.2;
-    const tr = mk('sel-bar'); place(tr, [1522, y + 2, 146, 17]);
+    const y = 224 + i * 26.5;
+    const lb = mk('sel-statlb'); place(lb, [1370, y, 142, 24]); bgSprite(lb, 1374, 230 + i * 27.2, 142, 24);
+    const tr = mk('sel-bar'); place(tr, [1514, y + 5, 126, 14]);
     const f = mk('sel-fill', tr); f.style.setProperty('--bc', col); bars.push(f);
-    const n = mk('sel-num'); place(n, [1676, y - 3, 30, 26]); nums.push(n);
+    const fa = mk('sel-fill alloc', tr); fa.style.setProperty('--bc', col); allocBars.push(fa);
+    const n = mk('sel-num'); place(n, [1642, y - 1, 70, 26]); nums.push(n);
   });
-  const pSkill = mk('sel-skill'); place(pSkill, [1468, 410, 240, 34]);
-  const pSkillD = mk('sel-skilld'); place(pSkillD, [1468, 446, 244, 48]);
-  const pPrev = mk('sel-prev'); place(pPrev, [1373, 504, 333, 156]);
+  // 按鈕：能力培養（有未分配點數時顯示驚嘆號）、角色詳情
+  const pTrain = document.createElement('button'); pTrain.className = 'sel-train'; st.appendChild(pTrain); place(pTrain, [1368, 366, 168, 42]);
+  pTrain.addEventListener('pointerup', (e) => { e.preventDefault(); e.stopPropagation(); openTraining(focus); });
+  const pDetail = document.createElement('button'); pDetail.className = 'sel-detail'; pDetail.innerHTML = '<i></i>角色詳情'; st.appendChild(pDetail); place(pDetail, [1544, 366, 166, 42]);
+  pDetail.addEventListener('pointerup', (e) => { e.preventDefault(); e.stopPropagation(); openDetail(focus); });
+  // 專屬球技：原圖標題與球技圖示切片
+  const skHead = mk('sel-skhead'); place(skHead, [1366, 414, 140, 28]); bgSprite(skHead, 1373, 378, 140, 28);
+  const skOrb = mk('sel-skorb'); place(skOrb, [1370, 444, 58, 58]); bgSprite(skOrb, 1375, 415, 75, 75);
+  const pSkill = mk('sel-skill'); place(pSkill, [1436, 440, 272, 30]);
+  const pSkillD = mk('sel-skilld'); place(pSkillD, [1436, 470, 276, 30]);
+  const pPrev = mk('sel-prev'); place(pPrev, [1373, 506, 333, 160]);
   const prevFig = mk('sel-prevfig', pPrev); const prevArc = mk('sel-prevarc', pPrev);
+  const pTalent = mk('sel-talent'); place(pTalent, [1380, 612, 320, 50]);
   let panelTimer = 0;
   function updatePanel(id: string) {
     const c = byId(id), sk = SKILLS.find(s => s.id === c.skill) || SKILLS.find(s => s.id.startsWith(c.skill))!;
@@ -156,19 +195,145 @@ export function buildSelect(ctx: SelectCtx) {
     pName.innerHTML = `<i class="gem"></i><b>${c.name}</b>`;
     pName.classList.remove('arcade'); void pName.offsetWidth; pName.classList.add('arcade');
     pType.textContent = c.type;
-    pIntro.innerHTML = c.intro.split('|').map(s => `<div>${s}</div>`).join('');
-    // 能力條依序填充
+    // 等級／經驗／未分配點數／天賦（每名角色獨立）
+    const pg = ctx.progOf(id) || newCharProg();
+    const maxed = pg.level >= PROG.charMaxLevel, need = charNeed(pg.level);
+    pBadge.style.backgroundImage = `url(${rankArt(charTier(pg.level))})`;
+    pLv.innerHTML = `Lv.<b>${pg.level}</b><small>/${PROG.charMaxLevel}</small>`;
+    pExpT.innerHTML = `<small>經驗值</small>${maxed ? 'MAX' : `${pg.exp.toLocaleString()} / ${need.toLocaleString()}`}`;
+    pExpFill.style.width = (maxed ? 100 : pg.exp / need * 100) + '%';
+    const base = baseOf(id), eff = effStats(id, pg);
+    pStatHead.innerHTML = `<b>能力值</b><small>（上限 ${PROG.statCap}）</small><span>總計 <em>${eff.reduce((a, v) => a + v, 0)}</em> / ${PROG.budget}</span>`;
+    pTrain.innerHTML = `<i></i>能力培養${pg.unspent ? '<em>!</em>' : ''}`;
+    pTrain.classList.toggle('has', pg.unspent > 0);
+    const tl = TALENTS[id];
+    pTalent.innerHTML = tl ? `<b>天賦</b><span>${tl.name}</span><small>${tl.desc}</small>` : '';
+    // 能力條依序填充：內定能力（深色）＋自由配點（亮色），上限 30
     clearTimeout(panelTimer);
-    bars.forEach((b, i) => { b.style.transition = 'none'; b.style.width = '0%'; nums[i].textContent = String(c.stats[STAT_KEYS[i][0]]); });
+    bars.forEach((b, i) => { b.style.transition = allocBars[i].style.transition = 'none'; b.style.width = allocBars[i].style.width = '0%'; nums[i].innerHTML = `${eff[i]}<small>/${PROG.statCap}</small>`; });
     void pName.offsetWidth;
-    bars.forEach((b, i) => { b.style.transition = `width 260ms cubic-bezier(.2,.9,.3,1) ${ctx.reduceFx ? 0 : i * 55}ms`; b.style.width = c.stats[STAT_KEYS[i][0]] * 10 + '%'; });
+    bars.forEach((b, i) => {
+      const tr = `width 260ms cubic-bezier(.2,.9,.3,1) ${ctx.reduceFx ? 0 : i * 55}ms`;
+      b.style.transition = allocBars[i].style.transition = tr;
+      b.style.width = base[i] / PROG.statCap * 100 + '%';
+      allocBars[i].style.width = (eff[i] - base[i]) / PROG.statCap * 100 + '%';
+    });
     const skName = c.skill === 'cyclone' ? '旋風月刃' : sk.name;
     pSkill.textContent = skName; pSkillD.textContent = sk.desc;
     // 球技預覽：碧海晴灣球場 + 該人物收桿格 + 專屬色彩彈道
     prevFig.style.backgroundImage = `url(art/char/${c.id}/swing.webp)`;
     prevArc.style.setProperty('--sc', sk.color);
     pPrev.classList.remove('go'); void pPrev.offsetWidth; pPrev.classList.add('go');
+    updateCardLv();
   }
+  /** 左側頭像卡片：各角色等級標籤 */
+  function updateCardLv() { for (const [id, t] of lvTags) t.innerHTML = `Lv.<b>${(ctx.progOf(id) || newCharProg()).level}</b>`; }
+
+  // ---------- 角色詳情 ----------
+  function openDetail(id: string) {
+    closeTraining();
+    const c = byId(id), pg = ctx.progOf(id) || newCharProg(), tl = TALENTS[id];
+    const sk = SKILLS.find(s => s.id === c.skill) || SKILLS.find(s => s.id.startsWith(c.skill))!;
+    const ov = mk('sel-trainov sel-detailov'); trainEl = ov; ov.style.setProperty('--cc', c.color);
+    ov.innerHTML = `<div class="sd-box"><div class="sd-head"><img src="${c.avatar}" alt=""><div><b>${c.name}</b><small>${c.type}・${c.role}</small></div><img class="sd-badge" src="${rankArt(charTier(pg.level))}" alt=""><span>Lv.<b>${pg.level}</b>/${PROG.charMaxLevel}</span></div>
+      <div class="sd-intro">${c.intro.split('|').join('')}</div>
+      <div class="sd-grid"><div><h4>★ 專屬球技</h4><b>${c.skill === 'cyclone' ? '旋風月刃' : sk.name}</b><p>${sk.desc}</p></div>
+        <div><h4>★ 專屬天賦</h4><b>${tl?.name ?? ''}</b><p>${tl?.desc ?? ''}</p></div></div>
+      <div class="sd-rec"><span>完成球洞<b>${pg.holes}</b></span><span>參賽場數<b>${pg.matches}</b></span><span>未分配點數<b>${pg.unspent}</b></span></div>
+      <div class="tr-btns"><button data-a="train">能力培養</button><button data-a="close" class="ok">關閉</button></div></div>`;
+    ov.addEventListener('pointerup', (e) => {
+      e.stopPropagation();
+      const a = (e.target as HTMLElement).closest('[data-a]') as HTMLElement | null;
+      if (e.target === ov || a?.dataset.a === 'close') closeTraining();
+      else if (a?.dataset.a === 'train') openTraining(id);
+    });
+  }
+
+  // ---------- V4.0 角色能力培養（全畫面） ----------
+  // 可增加或收回自由點數（不可低於內定能力）；「重置配點」把自由點數全部收回；「自動分配」依角色特色分配剩餘點數
+  // 所有變更在按「確認配點」前都只是預覽，返回或切換角色會詢問是否放棄
+  let trainEl: HTMLElement | null = null;
+  function openTraining(id: string) {
+    closeTraining();
+    const ov = mk('sel-trainov tr-full'); trainEl = ov;
+    const bgImg = document.createElement('img'); bgImg.className = 'tr-bg'; bgImg.src = 'art/screens/train_bg.webp'; bgImg.alt = ''; ov.appendChild(bgImg);
+    const title = mk('tr-title', ov, '<span>角色能力培養</span>');
+    const list = mk('tr-list', ov);
+    const up = document.createElement('button'); up.className = 'tr-arrow up'; list.appendChild(up);
+    const scroller = mk('tr-scroll', list);
+    const down = document.createElement('button'); down.className = 'tr-arrow down'; list.appendChild(down);
+    const fig = document.createElement('img'); fig.className = 'tr-fig'; fig.alt = ''; ov.appendChild(fig);
+    const plate = mk('tr-plate', ov);
+    const main = mk('tr-main', ov);
+    const btns = mk('tr-foot', ov, `<button data-a="back" class="b1"><i class="ic back"></i>返回</button><button data-a="reset" class="b1"><i class="ic reset"></i>重置配點</button><button data-a="auto" class="b1"><i class="ic auto"></i>自動分配</button><button data-a="ok" class="b2"><i class="ic ok"></i>確認配點</button>`);
+    void title;
+    let cid = id, cur = ctx.progOf(id) || newCharProg(), draft = [...cur.alloc] as Stat5;
+    const dirty = () => draft.some((v, i) => v !== cur.alloc[i]);
+    const renderList = () => {
+      scroller.innerHTML = CHARACTERS.map(c => `<button class="tr-av${c.id === cid ? ' on' : ''}" data-c="${c.id}" style="--cc:${c.color}"><img src="${c.avatar}" alt="${c.name}"><span>Lv.${(ctx.progOf(c.id) || newCharProg()).level}</span></button>`).join('');
+      scroller.querySelector<HTMLElement>('.tr-av.on')?.scrollIntoView({ block: 'center' });
+    };
+    const render = () => {
+      const c = byId(cid), base = baseOf(cid), tl = TALENTS[cid];
+      ov.style.setProperty('--cc', c.color);
+      const used = draft.reduce((a, v) => a + v, 0), left = cur.level - 1 - used;
+      const eff = base.map((b, i) => b + draft[i]);
+      const total = eff.reduce((a, v) => a + v, 0);
+      const maxed = cur.level >= PROG.charMaxLevel, need = charNeed(cur.level);
+      fig.src = c.portrait;
+      plate.innerHTML = `<img src="${rankArt(charTier(cur.level))}" alt=""><b>${c.name}</b><small>${c.role}</small>`;
+      main.innerHTML = `<div class="tr-top"><img class="tr-badge" src="${rankArt(charTier(cur.level))}" alt="">
+          <div class="tr-lvbox"><div class="tr-lv">Lv.<b>${cur.level}</b><small>/${PROG.charMaxLevel}</small><span>經驗值　${maxed ? 'MAX' : `${cur.exp.toLocaleString()} / ${need.toLocaleString()}`}</span></div>
+          <div class="tr-exp"><i style="width:${maxed ? 100 : cur.exp / need * 100}%"></i></div></div>
+          <div class="tr-left"><small>剩餘能力點數</small><b>${left}</b><em>PT</em></div></div>
+        <div class="tr-stats"><div class="tr-shead"><b>能力值分配</b><small>（單項上限 ${PROG.statCap}）</small><span>目前總和 <em>${total}</em> / ${PROG.budget}</span></div>
+        ${eff.map((v, i) => `<div class="tr-row" style="--bc:${STAT_KEYS[i][1]}"><i class="tr-ic" data-i="${i}"></i><span class="tr-lb">${STAT_ZH[i]}<small>${STAT_EN[i]}</small></span>
+          <span class="tr-bd">基礎 <b>${base[i]}</b>　+加成 <b>${draft[i]}</b>${draft[i] !== cur.alloc[i] ? `<em>${draft[i] > cur.alloc[i] ? '+' : ''}${draft[i] - cur.alloc[i]}</em>` : ''}</span>
+          <div class="tr-bar"><i class="b" style="width:${base[i] / PROG.statCap * 100}%"></i><i class="a" style="width:${Math.min(draft[i], cur.alloc[i]) / PROG.statCap * 100}%"></i><i class="n" style="width:${Math.max(0, draft[i] - cur.alloc[i]) / PROG.statCap * 100}%"></i></div>
+          <span class="tr-v">${v}<small>/${PROG.statCap}</small></span>
+          <button class="mi" data-d="-1" data-i="${i}" ${draft[i] > 0 ? '' : 'disabled'}>－</button><button class="pl" data-d="1" data-i="${i}" ${left > 0 && v < PROG.statCap ? '' : 'disabled'}>＋</button></div>`).join('')}</div>
+        <div class="tr-bottom"><div class="tr-tal"><h4>★ 專屬天賦</h4><div><i class="tr-talic"></i><b>${tl?.name ?? ''}</b><p>${tl?.desc ?? ''}</p></div></div>
+          <div class="tr-help"><h4>！配點說明</h4><p>◆ 每提升 1 個等級獲得 1 點能力點數。</p><p>◆ 所有能力單項上限為 ${PROG.statCap} 點，內定能力不可降低。</p><p>◆ 角色滿級（Lv.${PROG.charMaxLevel}）總能力為 ${PROG.budget} 點（${PROG.baseTotal} 基礎 + ${PROG.charMaxLevel - 1} 自由）。</p></div></div>`;
+      main.querySelectorAll<HTMLElement>('.tr-ic').forEach(e => { const i = +e.dataset.i!; e.dataset.w = '40'; bgSprite(e, 1378, 231 + i * 27.2, 22, 22); });
+      btns.querySelector<HTMLButtonElement>('[data-a="ok"]')!.disabled = !dirty();
+      btns.querySelector<HTMLButtonElement>('[data-a="reset"]')!.disabled = !draft.some(v => v > 0);
+      btns.querySelector<HTMLButtonElement>('[data-a="auto"]')!.disabled = left <= 0 || eff.every(v => v >= PROG.statCap);
+    };
+    const doSwitch = (nid: string) => { cid = nid; cur = ctx.progOf(nid) || newCharProg(); draft = [...cur.alloc] as Stat5; renderList(); render(); ctx.sfx.tick(true); };
+    const switchTo = (nid: string) => { if (nid !== cid) guard(() => doSwitch(nid)); };
+    /** 有未確認的配點時，先在遊戲內詢問是否放棄（不使用瀏覽器原生對話框） */
+    const guard = (go: () => void) => {
+      if (!dirty()) { go(); return; }
+      const ask = mk('tr-ask', ov, `<div><p>尚未確認的配點將會放棄，確定嗎？</p><div class="tr-btns"><button data-q="no">繼續配點</button><button data-q="yes" class="ok">放棄變更</button></div></div>`);
+      ask.addEventListener('pointerup', (e) => { e.stopPropagation(); const q = (e.target as HTMLElement).closest('[data-q]') as HTMLElement | null; if (!q && e.target !== ask) return; ask.remove(); if (q?.dataset.q === 'yes') go(); });
+    };
+    renderList(); render();
+    const step = (d: number) => { const i = CHARACTERS.findIndex(c => c.id === cid); switchTo(CHARACTERS[(i + d + 12) % 12].id); };
+    ov.addEventListener('pointerup', (e) => {
+      e.stopPropagation();
+      const t = e.target as HTMLElement;
+      if (t.closest('.tr-arrow')) { step(t.closest('.up') ? -1 : 1); return; }
+      const av = t.closest('[data-c]') as HTMLElement | null; if (av) { switchTo(av.dataset.c!); return; }
+      const b = t.closest('button') as HTMLButtonElement | null; if (!b || b.disabled) return;
+      if (b.dataset.i != null) {
+        const i = +b.dataset.i, d = +b.dataset.d!;
+        draft[i] = Math.max(0, draft[i] + d); ctx.sfx.tick(d > 0); render(); return;
+      }
+      const a = b.dataset.a;
+      if (a === 'back') { guard(() => { closeTraining(); updatePanel(focus); }); return; }
+      if (a === 'reset') { draft = [0, 0, 0, 0, 0]; ctx.sfx.tick(); render(); return; }
+      if (a === 'auto') { const left = cur.level - 1 - draft.reduce((x, v) => x + v, 0); draft = autoFill(cid, draft, left); ctx.sfx.chime([880, 1320], 0.04, 0.1); render(); return; }
+      if (a === 'ok') {
+        const n = setAlloc(cid, cur, draft);
+        if (!n) { ctx.toast('配點不合法，請重新分配'); draft = [...cur.alloc] as Stat5; render(); return; }
+        ctx.onTrain(cid, n); cur = n; draft = [...n.alloc] as Stat5;
+        ctx.sfx.chime([880, 1320, 1760], 0.05, 0.15);
+        renderList(); render();
+        if (cid === focus) updatePanel(focus); else updateCardLv();
+      }
+    });
+  }
+  function closeTraining() { trainEl?.remove(); trainEl = null; }
 
   // ---------- 選擇與順位規則 ----------
   let dragMoved = false;
@@ -217,6 +382,7 @@ export function buildSelect(ctx: SelectCtx) {
   });
   const onKey = (e: KeyboardEvent) => {
     if (!document.body.contains(st)) { removeEventListener('keydown', onKey); return; }
+    if (trainEl) { if (e.key === 'Escape') closeTraining(); return; }
     if (e.key === 'ArrowLeft') rotate(-1); else if (e.key === 'ArrowRight') rotate(1);
     else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       const i = CHARACTERS.findIndex(c => c.id === focus), n = (i + (e.key === 'ArrowDown' ? 4 : -4) + 12) % 12; choose(CHARACTERS[n].id, 'key');
@@ -252,11 +418,12 @@ export function buildSelect(ctx: SelectCtx) {
   // 初始畫面
   focus = lineup.includes(focus) ? focus : lineup[0];
   moveCursor(focus); updatePanel(focus); layout(1, null); updateTags(); setFilter('all');
+  if (ctx.openTrain) { const t = ctx.openTrain; if (t !== focus) { focus = t; moveCursor(t); updatePanel(t); } setTimeout(() => openTraining(t), ctx.reduceFx ? 0 : 400); }
   const settle = () => layout(1, null);
   lineup.forEach(id => { const im = imgCache[id]; if (im && !im.complete) im.addEventListener('load', settle, { once: true }); });
 
   return {
-    choose: (id: string) => choose(id, 'card'), rotate, confirm, setFilter,
+    choose: (id: string) => choose(id, 'card'), rotate, confirm, setFilter, openTraining, closeTraining,
     get lineup() { return lineup.slice(); }, get focus() { return focus; }, get filter() { return filter; },
   };
 }

@@ -1,3 +1,4 @@
+import { baseOf, toStatObj, type Stat5 } from './progression';
 // 遊戲數值資料（資料驅動：新增球桿/角色/球技只需修改此處或 JSON）
 
 export interface ClubDef {
@@ -30,6 +31,7 @@ export interface CharStats { power: number; control: number; accuracy: number; s
 export interface CharDef {
   id: string; name: string; gender: 'F' | 'M'; role: string; type: string; color: string; intro: string;
   stats: CharStats; skill: string;
+  legacyStats?: number[];
   artReady: boolean;          // 有正式揮桿圖集，可以出戰
   portrait: string;           // 全身立繪（選角、大廳）
   avatar: string;             // 頭像
@@ -42,11 +44,12 @@ export interface CharDef {
 const C = (id: string, name: string, gender: 'F' | 'M', type: string, color: string, role: string, intro: string,
   st: [number, number, number, number, number], skill: string, artReady = true, placeholder: string[] = ['推桿動畫', '反應動畫']): CharDef => ({
   id, name, gender, type, color, role, intro, skill, artReady, placeholder,
-  stats: { power: st[0], control: st[1], accuracy: st[2], spin: st[3], curve: st[4] },
+  // V4.0：能力改由 progression.ts 的 CHAR_BASE（Lv.1 內定 22 點、單項上限 30）統一提供；st 參數只保留舊版數值供對照
+  stats: toStatObj(baseOf(id)), legacyStats: st,
   portrait: `art/char/${id}/portrait.webp`, avatar: `art/char/${id}/avatar.webp`, anim: `data/characters/${id}.json`,
 });
 
-// 能力總和統一為 35（定位不同、強項不同，沒有全面較強的角色）
+// 角色 Lv.1 內定能力見 progression.ts（總和 22）；下列陣列為 V3 舊版能力（1～10），僅供對照
 export const CHARACTERS: CharDef[] = [
   { ...C('haneu', '晴羽', 'F', '平衡型', '#ff8fc4', '元氣開朗的陽光球手', '元氣開朗的陽光球手，|總是帶著笑容面對挑戰！|擁有均衡的能力，|最適合初次踏上球場的玩家。', [7, 7, 8, 7, 6], 'comet', true, ['正式全身立繪（暫用反應圖）']), animBack: 'data/characters/haneu_back.json',
     putt: 'putt', react: 'react' },
@@ -95,3 +98,6 @@ export const ITEMS: ItemDef[] = [
 ];
 
 export const YD = 1.0936133;
+
+/** 以實際能力（內定＋自由配點，或線上比賽鎖定的能力快照）取代角色資料中的能力值 */
+export const charWithStats = (c: CharDef, s?: Stat5 | null): CharDef => s && s.length === 5 ? { ...c, stats: toStatObj(s) } : c;
