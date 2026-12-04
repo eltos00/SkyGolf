@@ -1425,7 +1425,8 @@ export class Round {
   private bindInput(canvas: HTMLCanvasElement) {
     const h = this.hud;
     const on = (el: EventTarget, ev: string, fn: (e: any) => void, opt?: any) => { el.addEventListener(ev, fn, opt); this.disposers.push(() => el.removeEventListener(ev, fn, opt)); };
-    const tap = (el: HTMLElement, fn: (e: PointerEvent) => void) => on(el, 'pointerdown', (e: PointerEvent) => { e.preventDefault(); e.stopPropagation(); el.classList.add('press'); setTimeout(() => el.classList.remove('press'), 120); fn(e); });
+    // 球場介面按鈕：按下即有音效（若該操作本身已有專屬音效則不重複）
+    const tap = (el: HTMLElement, fn: (e: PointerEvent) => void) => (el.dataset.sfx = 'tap', on(el, 'pointerdown', (e: PointerEvent) => { A.uiAuto('click'); e.preventDefault(); e.stopPropagation(); el.classList.add('press'); setTimeout(() => el.classList.remove('press'), 120); fn(e); }));
     this.bindShotButton(on);
     this.bindSpinPanel(on);
     tap(h.view, () => { this.resetCamera(); this.hud.toast('視角已重置', 900); });
@@ -1434,11 +1435,12 @@ export class Round {
     tap(h.itemBtn, () => this.openItems());
     // 球桿：點一下切換下一支，長按開啟選單
     let clubTimer: any = 0, clubLong = false;
-    on(h.club, 'pointerdown', (e: PointerEvent) => { e.preventDefault(); e.stopPropagation(); clubLong = false; h.club.classList.add('press'); clubTimer = setTimeout(() => { clubLong = true; h.club.classList.remove('press'); this.openClubs(); }, 450); });
+    h.club.dataset.sfx = 'tap'; on(h.club, 'pointerdown', (e: PointerEvent) => { A.uiAuto('click'); e.preventDefault(); e.stopPropagation(); clubLong = false; h.club.classList.add('press'); clubTimer = setTimeout(() => { clubLong = true; h.club.classList.remove('press'); this.openClubs(); }, 450); });
     const clubUp = (e: PointerEvent) => { e.preventDefault(); clearTimeout(clubTimer); h.club.classList.remove('press'); if (!clubLong && e.type === 'pointerup') this.cycleClub(1); clubLong = true; };
     on(h.club, 'pointerup', clubUp); on(h.club, 'pointercancel', clubUp); on(h.club, 'pointerleave', (e: PointerEvent) => { if (!clubLong) { clearTimeout(clubTimer); h.club.classList.remove('press'); clubLong = true; } void e; });
     const hold = (el: HTMLElement, d: number) => {
-      on(el, 'pointerdown', (e: PointerEvent) => { e.preventDefault(); e.stopPropagation(); if (this.state === 'aim') { this.heading += d * 0.3 * Math.PI / 180; this.previewDirty = true; this.easyPlan = null; } this.headHold = d; el.classList.add('press'); });
+      el.dataset.sfx = 'tap';
+      on(el, 'pointerdown', (e: PointerEvent) => { A.uiAuto('tab'); e.preventDefault(); e.stopPropagation(); if (this.state === 'aim') { this.heading += d * 0.3 * Math.PI / 180; this.previewDirty = true; this.easyPlan = null; } this.headHold = d; el.classList.add('press'); });
       const up = () => { this.headHold = 0; el.classList.remove('press'); };
       on(el, 'pointerup', up); on(el, 'pointercancel', up); on(el, 'pointerleave', up);
     };

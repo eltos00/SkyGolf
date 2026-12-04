@@ -127,12 +127,24 @@
 - 不信任玩家修改過的 IndexedDB 或 localStorage：線上成績與獎勵由伺服器決定，雲端存檔有合理性檢查。
 - **限制：** 單人模式在玩家裝置上執行，伺服器只能擋下明顯的竄改，無法逐桿驗證單人遊戲的獎勵。
 
-## 11. 免費寄信服務的限制（重要）
-- 目前使用 Supabase 預設的寄信服務（免費），沒有另外開通付費寄信，也沒有使用世界寫真館的任何寄信設定。
-- 預設寄信服務**只會寄給專案組織成員的信箱**（目前是 eltos1024@gmail.com），而且**整個專案每小時最多 2 封**認證類郵件。
-- 寄給其他信箱時，Supabase 會回傳 `email_address_not_authorized`，遊戲會顯示「寄信服務尚未開放此收件地址」，不會假裝寄出成功。
-- 額度用完時顯示「寄信額度已達上限」。訪客遊玩、既有帳號登入和線上對戰都不受影響。
-- 正式開放一般玩家註冊前，需要在 Supabase 後台 Authentication → Emails → SMTP Settings 填入免費的 SMTP 服務（例如 Brevo 免費方案每天 300 封、Resend 免費方案每月 3,000 封）。程式不需要修改。
+## 11. 寄信服務：Brevo 免費方案（2026-12-04 設定完成）
+- Supabase 後台 Authentication → Emails → SMTP Settings 已開啟自訂 SMTP：
+  | 欄位 | 設定 |
+  |---|---|
+  | 寄件信箱 | eltos1024@gmail.com（Brevo 已驗證的寄件人） |
+  | 寄件人名稱 | 飛天高球 Sky Golf |
+  | 主機／連接埠 | smtp-relay.brevo.com／587 |
+  | 帳號 | Brevo SMTP 登入帳號（Brevo → SMTP & API 頁面可查） |
+  | 密碼 | 飛天高球專用 SMTP 金鑰 `supabase-skygolf`（由擁有者本人貼上；只存在 Supabase 加密欄位，不在程式碼或文件中） |
+- 金鑰獨立：不共用月光酒館的 `supabase-moonlight` 金鑰，也沒有使用世界寫真館的任何寄信設定。
+- 金鑰期限：建立日起一年（2027-12-04）；**連續 90 天沒有寄信也會自動失效**。失效時到 Brevo 產生新金鑰，再貼到 Supabase 密碼欄即可，程式不需修改。
+- 額度：Brevo 免費方案每天 300 封；Supabase 開啟自訂 SMTP 後認證信上限為每小時 30 封（可在 Authentication → Rate Limits 調整）。
+- 信件範本（中文）：
+  - 綁定信箱（Change email address）：主旨「【飛天高球】請確認你要綁定的電子信箱」
+  - 重設密碼（Reset password）：主旨「【飛天高球】重設你的密碼」
+  - 連結回到 Site URL `https://skygolf.dpdns.org`（允許跳轉：skygolf.dpdns.org、eltos00.github.io/SkyGolf、localhost:5173）。
+- 到達率：寄件人目前是 Gmail 免費信箱，部分信箱可能把信歸到垃圾郵件。之後可在 Brevo 驗證 `skygolf.dpdns.org` 網域（DKIM／DMARC 的 DNS 紀錄），再把寄件信箱改成該網域的地址。
+- 寄信失敗時遊戲照實顯示錯誤（額度已滿、寄信服務錯誤），不會假裝寄出成功。
 
 ## 12. 測試結果
 | # | 項目 | 結果 |
@@ -145,7 +157,7 @@
 | 5 | 訪客與正式帳號線上對戰 | 對戰流程沿用 V3.7，已實測；正式帳號對戰需在第 2 項完成後進行 |
 
 ## 13. 尚未完成的設定
-- [ ] 正式開放一般玩家註冊前，設定免費 SMTP（第 11 節）
+- [x] 設定免費 SMTP（Brevo，第 11 節）
 - [ ] 用你的信箱實際完成第 2、3、4 項測試
 - [ ] 訪客進度與既有正式帳號的「安全合併」（目前不提供，兩份資料分開保存）
 - [ ] 帳號面板的頭像目前使用出戰角色頭像，沒有新增點陣美術

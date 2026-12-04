@@ -383,6 +383,8 @@ export function buildSelect(ctx: SelectCtx) {
   const onKey = (e: KeyboardEvent) => {
     if (!document.body.contains(st)) { removeEventListener('keydown', onKey); return; }
     if (trainEl) { if (e.key === 'Escape') closeTraining(); return; }
+    // 正在輸入名稱時，方向鍵與 Enter 交給輸入框（Enter 收起鍵盤，不直接確定選擇）
+    if ((e.target as HTMLElement)?.closest?.('input, textarea')) { if (e.key === 'Enter') (e.target as HTMLElement).blur(); return; }
     if (e.key === 'ArrowLeft') rotate(-1); else if (e.key === 'ArrowRight') rotate(1);
     else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       const i = CHARACTERS.findIndex(c => c.id === focus), n = (i + (e.key === 'ArrowDown' ? 4 : -4) + 12) % 12; choose(CHARACTERS[n].id, 'key');

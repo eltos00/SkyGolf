@@ -37,7 +37,47 @@ function goFullscreen() {
     } catch { /* not allowed */ }
   }
 }
-document.addEventListener('pointerdown', () => { goFullscreen(); A.unlockAudio(); bgm.unlock(); }, { capture: true });
+const isField = (t: EventTarget | null) => !!(t as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable]');
+document.addEventListener('pointerdown', (e) => {
+  // 點輸入框時不切換全螢幕：切換會改變視窗大小並讓手機鍵盤失去焦點，造成無法打字
+  if (!isField(e.target)) goFullscreen();
+  A.unlockAudio(); bgm.unlock();
+}, { capture: true });
+// ---------- 全域介面音效：遊戲中任何可點擊的操作都有音效（已有專屬音效的操作不重複） ----------
+const SFX_SEL = 'button, .pbtn, .spot, [data-a], [data-b], [data-c], [data-q], [data-code], [data-t], .net-item, .tr-av, .tr-arrow, summary, label, select, a, .rb, .vb, .lobby-fig';
+function sfxKind(t: HTMLElement): A.UiSfx {
+  if (t.matches('[disabled], [aria-disabled="true"], .off, .disabled') || (t as HTMLButtonElement).disabled) return 'error';
+  const txt = (t.textContent || '').trim();
+  if (t.matches('.close, .back, [data-a="back"], [data-a="cancel"], [data-a="close"], [data-b="lobby"], [data-q="no"]') || /^(返回|關閉|取消|◀)/.test(txt)) return 'back';
+  if (t.matches('.mi, [data-d="-1"]')) return 'minus';
+  if (t.matches('.pl, [data-d="1"]')) return 'plus';
+  if (t.matches('.rs-tabs b, .vsr-tabs b, [data-t], summary, .sel-tab')) return 'tab';
+  if (t.matches('label, select') || t.querySelector?.('input[type=checkbox]')) return 'toggle';
+  if (t.matches('.gold, .ok, .b2, .again, [data-a="ok"], [data-a="train"], [data-a="grow"], .rsb.gold')) return 'confirm';
+  if (t.matches('[data-a="detail"], .sel-detail, .sel-train, [data-a="auto"]')) return 'open';
+  return 'click';
+}
+function pointerTarget(e: Event): HTMLElement | null {
+  const tg = e.target as HTMLElement | null;
+  if (!tg?.closest || tg.closest('[data-sfx="tap"], canvas, input[type=text], input:not([type]), input[type=email], input[type=password], textarea')) return null;
+  const hit = tg.closest(SFX_SEL) as HTMLElement | null;
+  if (hit) return hit;
+  // 沒有標記的元素：沿父層找可點擊（cursor: pointer）的元素
+  for (let n: HTMLElement | null = tg, i = 0; n && i < 4; n = n.parentElement, i++) if (getComputedStyle(n).cursor === 'pointer') return n;
+  return null;
+}
+document.addEventListener('pointerup', (e) => { const t = pointerTarget(e); if (t) A.uiAuto(sfxKind(t)); }, { capture: true });
+document.addEventListener('change', (e) => { const t = e.target as HTMLInputElement; if (t.matches?.('input[type=checkbox], select')) A.uiAuto('toggle'); }, { capture: true });
+let slideT = 0;
+document.addEventListener('input', (e) => { const t = e.target as HTMLInputElement; if (t.type === 'range' && performance.now() - slideT > 70) { slideT = performance.now(); A.sfxUi('slide'); } }, { capture: true });
+document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && isField(e.target)) A.uiAuto('confirm'); }, { capture: true });
+
+// 手機鍵盤彈出時把輸入框捲到可見位置（橫向螢幕鍵盤會蓋住大半畫面）
+document.addEventListener('focusin', (e) => {
+  const t = e.target as HTMLElement;
+  if (!isField(t) || (t as HTMLInputElement).type === 'checkbox' || (t as HTMLInputElement).type === 'range') return;
+  setTimeout(() => t.scrollIntoView({ block: 'center', inline: 'nearest' }), 320);
+});
 document.addEventListener('dblclick', e => e.preventDefault());
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('contextmenu', e => e.preventDefault());
@@ -54,8 +94,30 @@ function pickVariant(name: string) {
   for (const v of vs) { const d = Math.abs(Math.log(v.ar / ar)); if (d < bd) { bd = d; best = v; } }
   return best;
 }
+/**
+ * 無 UI 底圖（clean）的畫面改用「自適應版面」：舞台填滿整個螢幕、背景以 cover 鋪滿（不再有上下模糊邊條），
+ * 按鈕依位置分成上／中／下（或左／中／右）三組錨定，平板等較高的螢幕多出來的空間平均分配在組與組之間。
+ */
+function adaptMap(st: HTMLElement) {
+  const v = (st as any)._v as Variant, W = v.w, H = v.h, vw = st.clientWidth || innerWidth, vh = st.clientHeight || innerHeight;
+  const s = Math.min(vw / W, vh / H), ex = vw - W * s, ey = vh - H * s;
+  return { s, ex, ey, W, H };
+}
+function placeAdaptive(d: HTMLElement, st: HTMLElement, r: [number, number, number, number]) {
+  const { s, ex, ey, W, H } = adaptMap(st);
+  const cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
+  const ay = cy < H * 0.15 ? 0 : cy > H * 0.85 ? 1 : 0.5, ax = cx < W * 0.3 ? 0 : cx > W * 0.7 ? 1 : 0.5;
+  d.style.left = `${r[0] * s + ex * ax}px`; d.style.top = `${r[1] * s + ey * ay}px`;
+  if (r[2]) d.style.width = `${r[2] * s}px`;
+  d.style.height = `${r[3] * s}px`;
+}
+function relayoutAdaptive(st: HTMLElement) {
+  st.style.setProperty('--as', String(adaptMap(st).s));
+  st.querySelectorAll<HTMLElement>('[data-r]').forEach(d => placeAdaptive(d, st, JSON.parse(d.dataset.r!)));
+}
 function layoutStage(st: HTMLElement, v: Variant) {
   const vw = innerWidth, vh = innerHeight;
+  if (v.clean) { st.style.width = vw + 'px'; st.style.height = vh + 'px'; (st as any)._v = v; st.classList.add('adaptive'); relayoutAdaptive(st); return; }
   const sc = Math.min(vw / v.w, vh / v.h), sv = Math.max(vw / v.w, vh / v.h);
   const s = sv / sc <= 1.035 ? sv : sc; // 差距小於 3.5% 直接滿版（裁切極少）
   st.style.width = v.w * s + 'px'; st.style.height = v.h * s + 'px';
@@ -64,7 +126,8 @@ function screenStage(name: string, spots: Spot[]) {
   app.innerHTML = '';
   const v = pickVariant(name);
   const wrap = el('div', 'screen', app);
-  const bg = el('div', 'screen-bg', wrap); bg.style.backgroundImage = `url(${v.img})`;
+  // 一般畫面在螢幕比例不同時以模糊背景補邊；自適應畫面直接滿版，不需要模糊層（也較省電）
+  if (!v.clean) { const bg = el('div', 'screen-bg', wrap); bg.style.backgroundImage = `url(${v.img})`; }
   const st = el('div', 'stage', wrap);
   layoutStage(st, v);
   const im = el('img', 'stage-img', st) as HTMLImageElement; im.src = v.img; im.draggable = false;
@@ -82,11 +145,15 @@ function screenStage(name: string, spots: Spot[]) {
   return { wrap, st, v };
 }
 function setRect(d: HTMLElement, v: Variant, r: [number, number, number, number]) {
+  const st = d.closest('.stage.adaptive') as HTMLElement | null;
+  if (st && v.clean) { d.dataset.r = JSON.stringify(r); placeAdaptive(d, st, r); return; }
   d.style.left = `${r[0] / v.w * 100}%`; d.style.top = `${r[1] / v.h * 100}%`; d.style.width = `${r[2] / v.w * 100}%`; d.style.height = `${r[3] / v.h * 100}%`;
 }
 let lastScreen: (() => void) | null = null;
 window.addEventListener('resize', () => {
   if (!curStage || !document.body.contains(curStage.st)) return;
+  // 手機鍵盤彈出會觸發 resize：輸入中不重建畫面，避免輸入框被移除而中斷打字
+  if (isField(document.activeElement)) return;
   const v = pickVariant(curStage.name);
   if (v !== curStage.v && lastScreen && !document.querySelector('.overlay')) lastScreen();
   else layoutStage(curStage.st, curStage.v);
@@ -185,7 +252,7 @@ function showSelect(focusId?: string, train = false) {
   );
   const { st, v } = screenStage('select', spots);
   const nameBox = overlayLabel(st, v, 'oName', '', 'namebox');
-  const input = document.createElement('input'); input.maxLength = 10; input.value = save.name; nameBox.appendChild(input);
+  const input = document.createElement('input'); input.maxLength = 10; input.value = save.name; input.enterKeyHint = 'done'; input.autocomplete = 'off'; input.spellcheck = false; nameBox.appendChild(input);
   sel = buildSelect({
     st, W: v.w, H: v.h, lineup: save.lineup || [save.charId], focus: focusId || save.charId,
     progOf: (id) => save.chars?.[id],
@@ -267,7 +334,7 @@ function showLobby() {
     const fig = el('button', 'lobby-fig', st, `<img src="${ch.portrait}" alt="${ch.name}"><i class="fig-hit"></i>`) as HTMLButtonElement;
     fig.style.setProperty('--cc', ch.color);
     const fx = 560, fy = 800, fh = 760;
-    fig.style.left = `${fx / v.w * 100}%`; fig.style.top = `${(fy - fh) / v.h * 100}%`; fig.style.height = `${fh / v.h * 100}%`;
+    setRect(fig, v, [fx, fy - fh, 0, fh]);
     fig.addEventListener('pointerup', () => { A.sfxTick(true); showSelect(); });
     // 人物腳部擋到下方選單時：重疊的部分改成半透明，且點擊會穿透到選單按鈕
     const im = fig.querySelector('img') as HTMLImageElement;
@@ -295,7 +362,8 @@ function showLobby() {
 function modal(title: string, body: string, bind?: (m: HTMLElement) => void) {
   const ov = el('div', 'overlay', app);
   ov.innerHTML = `<div class="gpanel"><h3>${title}</h3>${body}<div class="pbtn close">關閉</div></div>`;
-  ov.addEventListener('pointerup', e => { if ((e.target as HTMLElement).classList.contains('close') || e.target === ov) ov.remove(); });
+  A.uiAuto('open');
+  ov.addEventListener('pointerup', e => { if ((e.target as HTMLElement).classList.contains('close') || e.target === ov) { A.uiAuto('back'); ov.remove(); } });
   bind?.(ov);
 }
 function showSettings() {
@@ -383,6 +451,10 @@ function showVersusMenu() {
 
 // ---------- 比賽 ----------
 let atlasCache: AtlasDef | null = null; let atlasFor = '';
+/** 地圖 → 背景音樂。新增地圖時只要在這裡加一行 */
+const COURSE_BGM: Record<string, 'bay' | 'hall'> = { bihai: 'bay' };
+/** 本場地圖（目前只有碧海晴灣；線上房間依伺服器紀錄） */
+const courseOf = (online?: OnlineRoom): string => (online?.snap?.room as any)?.course_id || 'bihai';
 let lastMode: { practice: boolean; vs?: VersusConfig } = { practice: false };
 async function startHole(practice = false, vs?: VersusConfig, online?: OnlineRoom) {
   disposeRound();
@@ -390,8 +462,9 @@ async function startHole(practice = false, vs?: VersusConfig, online?: OnlineRoo
   // 記憶最後遊玩的模式（快速開始使用；存於存檔，正式帳號會隨存檔同步）
   save.lastMode = online ? { kind: 'online' } : vs ? { kind: 'cpu', level: vs.level, cpuId: vs.cpuId } : practice ? { kind: 'practice' } : { kind: 'solo' };
   writeSave(save);
-  // 練習場（碧海晴灣）播放 bay；其他比賽不播背景音樂（保留擊球音效清晰）
-  if (practice) { bgm.prefetch('bay'); bgm.play('bay'); } else bgm.stop();
+  // 背景音樂依「地圖」決定，與模式無關：練習場、單人、對戰電腦、線上多人、日後的錦標賽，在同一張地圖都播同一首
+  const track = COURSE_BGM[courseOf(online)] ?? null;
+  if (track) { bgm.prefetch(track); bgm.play(track); } else bgm.stop();
   const title = online ? `線上對戰：房間 ${online.snap!.room.code}` : vs ? `對戰電腦：${charById(vs.cpuId).name}（${CPU_LEVEL_NAME(vs.level)}）` : practice ? '練習場' : '訓練模式';
   app.innerHTML = `<div class="loading" style="background-image:linear-gradient(180deg,rgba(0,0,0,0) 70%,rgba(6,30,70,.45)),url(art/ui/loading_bihai.webp)"><div class="ld-glow"><div class="ld-logo" style="background-image:url(art/ui/logo_mid.webp)"></div></div><div class="ld-bar"><i></i></div><p>${title}　正在前往 碧海晴灣…</p></div>`;
   const [{ Round }, course] = await Promise.all([import('./game/round'), loadCourse('bihai')]);
@@ -466,40 +539,16 @@ function showResult(r: HoleResult) {
     if (c.levels) showLevelUps(c.levels);
   });
   if (vsr) { showVersusResult(r, vsr, { coins, exp, up, gpCoins, isOnline, gx, levels }); if (levels) showLevelUps(levels); return; }
-  const cls = r.name === 'GIVE UP' ? 'over' : r.holeInOne ? 'hio' : diff < 0 ? 'under' : diff === 0 ? 'par' : 'over';
-  const need = expToNext(save.level);
-  const ov = el('div', 'overlay result', app);
-  ov.innerHTML = `<div class="res-card s-${cls}">
-    <div class="res-left">
-      <div class="res-course">碧海晴灣<span>HOLE 1</span><span>PAR ${r.par}</span></div>
-      <div class="res-badge"><div class="ho-rays"></div><div class="ho-ribbon"><span>${r.name}</span></div></div>
-      <div class="res-strokes"><b>${r.strokes}</b><small>桿</small><i>${r.name === 'GIVE UP' ? '—' : diff === 0 ? 'E' : (diff > 0 ? '+' : '') + diff}</i></div>
-      ${newBest ? '<div class="res-best">★ 新紀錄 NEW RECORD</div>' : ''}
-    </div>
-    <div class="res-right">
-      <div class="res-stats">
-        <div><span>完美擊球</span><b>${r.perfects}</b></div>
-        <div><span>特殊球技</span><b>${r.skillUsed}</b></div>
-        <div><span>最遠開球</span><b>${r.longest ? (r.longest * 1.0936).toFixed(0) + '<small>yd</small>' : '—'}</b></div>
-        <div class="gp"><span>技巧獎金</span><b>${(r.stats?.gp || 0).toLocaleString()}<small>GP</small></b></div>
-      </div>
-      ${gpCoins ? `<div class="res-gpconv">技巧獎金轉換 +${gpCoins} 金幣</div>` : ''}
-      <div class="res-rewards">
-        <div class="rw coin"><i></i><span>金幣</span><b data-to="${coins}">+0</b></div>
-        <div class="rw exp"><i></i><span>帳號經驗</span><b data-to="${exp}">+0</b></div>
-      </div>
-      <div class="res-level"><span class="lv">帳號 Lv.${save.level}${up ? '<em>LEVEL UP!</em>' : ''}</span><div class="lvbar"><i style="width:${save.exp / need * 100}%"></i></div><small>${save.exp} / ${need}</small></div>
-      <details class="res-growth" open data-growth>${growthHtml(gx, levels, isOnline ? '伺服器確認中…' : '')}</details>
-      <div class="res-btns"><button class="rb again" id="again">再打一次</button><button class="rb lobby" id="lobby">返回大廳</button></div>
-      ${firstMatch && authMod?.acct.kind !== 'account' && ONLINE_READY ? '<div class="res-bind"><span>綁定電子信箱，即可在更換手機或清除瀏覽器資料後恢復遊戲進度。</span><b id="bindhint">綁定帳號</b></div>' : ''}
-    </div></div>`;
-  ov.querySelectorAll<HTMLElement>('[data-to]').forEach(b => {
-    const to = +b.dataset.to!, t0 = performance.now();
-    const step = (t: number) => { const k = Math.min(1, (t - t0) / 900); b.textContent = '+' + Math.round(to * (1 - Math.pow(1 - k, 3))).toLocaleString(); if (k < 1) requestAnimationFrame(step); };
-    requestAnimationFrame(step);
+  // 單人／練習：比賽結算（成長頁）
+  const ov = rsOverlay('solo');
+  ov.querySelector('.rs-stage')!.innerHTML = growthPage({ r, mode: 'solo', coins, gpCoins, newBest, gx, levels, isOnline: false })
+    + (firstMatch && authMod?.acct.kind !== 'account' && ONLINE_READY ? `<div class="rs-bind" style="${P(560, 806, 760, 30)}">綁定電子信箱，即可在更換手機後恢復遊戲進度。<b id="bindhint">綁定帳號</b></div>` : '');
+  rsCount(ov);
+  bindRsButtons(ov, {
+    lobby: () => { disposeRound(); showLobby(); },
+    again: () => startHole(lastMode.practice, lastMode.vs),
+    cont: () => { disposeRound(); showSelect(); },
   });
-  ov.querySelector('#again')!.addEventListener('pointerup', () => startHole(lastMode.practice, lastMode.vs));
-  ov.querySelector('#lobby')!.addEventListener('pointerup', () => showLobby());
   ov.querySelector('#bindhint')?.addEventListener('pointerup', () => openAccountUI('register'));
   if (levels) showLevelUps(levels);
 }
@@ -532,6 +581,8 @@ function growthHtml(gx: MatchExp | null, lv: GrantResult | null, note = '') {
 }
 function setGrowth(gx: MatchExp | null, lv: GrantResult | null, note: string) {
   document.querySelectorAll<HTMLElement>('[data-growth]').forEach(e => { e.innerHTML = growthHtml(gx, lv, note); });
+  document.querySelectorAll<HTMLElement>('[data-growth2]').forEach(e => { e.innerHTML = growthInner(gx, lv, note); });
+  document.querySelectorAll<HTMLElement>('[data-growlabel]').forEach(e => { e.innerHTML = gx ? growLabel(gx, false) : `角色成長　${note || ''} ▶`; });
 }
 /** LEVEL UP 演出：結算畫面出現後依序顯示（不打斷擊球或回合）；支援一次跨越多級 */
 function showLevelUps(lv: GrantResult) {
@@ -561,7 +612,6 @@ function showVersusResult(r: HoleResult, v: VersusResult, rw: { coins: number; e
   const me = r.stats, op = v.cpuStats;
   const myName = v.myName || save.name || '玩家';
   const opName = v.level === 'online' ? v.cpuName : `電腦・${v.cpuName}`;
-  const badge = (o: 'win' | 'lose' | 'draw') => `<div class="vsr-badge b-${o}">${o === 'win' ? 'WIN' : o === 'lose' ? 'LOSE' : 'DRAW'}</div>`;
   const opOutcome = v.outcome === 'win' ? 'lose' : v.outcome === 'lose' ? 'win' : 'draw';
   const yd = (m: number) => m > 0 ? `${Math.round(m * 1.0936)}<small>yd</small>` : '—';
   const mt = (m: number) => m > 0 ? `${m.toFixed(1)}<small>m</small>` : '—';
@@ -581,59 +631,174 @@ function showVersusResult(r: HoleResult, v: VersusResult, rw: { coins: number; e
   const reason = v.decided === 'forfeit' ? `${loser} 中途離開，${winner} 獲勝` : v.decided === 'gp' ? `桿數相同，${winner} 以較高的技巧獎金獲勝！`
     : v.decided === 'draw' ? '桿數與技巧獎金完全相同，雙方平手！' : `${winner} 以較少的桿數獲勝（${v.outcome === 'win' ? r.strokes : v.cpuStrokes} 比 ${v.outcome === 'win' ? v.cpuStrokes : r.strokes} 桿）`;
   const score = (st: number, res: string) => res === 'GIVE UP' || res === '—' && !st ? '棄' : String(st);
-  const side = (who: 'me' | 'op', name: string, charId: string, strokes: string, result: string, gp: number, o: 'win' | 'lose' | 'draw') => `
-    <div class="vsr-side ${who} o-${o}">
-      <div class="vsr-por" style="background-image:url(${charById(charId).portrait})"></div>
-      ${badge(o)}
-      <div class="vsr-info"><div class="vsr-nm">${o === 'win' ? '<i class="crown">👑</i>' : ''}${name}</div>
-        <div class="vsr-lab">總桿數</div><b class="vsr-strokes">${strokes}</b><small class="vsr-res">${result}</small>
-        <div class="vsr-lab">技巧獎金</div><b class="vsr-gp"><i class="coin"></i>${gp.toLocaleString()}<small>GP</small></b></div>
+  const ov = rsOverlay('vs');
+  const stage = ov.querySelector('.rs-stage') as HTMLElement;
+  const myCh = r.charId, opCh = v.cpuCharId;
+  const panel = (who: 'me' | 'op', name: string, strokes: string, result: string, gp: number, o: 'win' | 'lose' | 'draw', x: number) => `
+    <div class="rs-ribbon r-${o}" style="${P(x + 20, 236, 340, 110)}"><span>${o === 'win' ? 'WIN' : o === 'lose' ? 'LOSE' : 'DRAW'}</span></div>
+    <div class="rs-npanel ${who} o-${o}" style="${P(x, 350, 380, 340)}">
+      <div class="np-name"><i>${o === 'win' ? '👑' : '👤'}</i>${esc(name)}</div>
+      <div class="np-lab">總桿數</div><b class="np-strokes">${strokes}</b><small class="np-res">${result}</small>
+      <div class="np-lab">技巧獎金</div><b class="np-gp"><i class="coin"></i>${gp.toLocaleString()}<small>GP</small></b>
     </div>`;
-  const ov = el('div', 'overlay result vsr', app);
-  ov.innerHTML = `<div class="vsr-card o-${v.outcome}">
-    <div class="vsr-title"><span>對戰結算</span><small>飛天高球 SKY GOLF・碧海晴灣 HOLE 1・PAR ${r.par}</small></div>
-    <div class="vsr-body">
-      ${side('me', myName, r.charId, score(r.strokes, r.name), r.name === 'GIVE UP' ? '棄權' : r.name, me.gp, v.outcome)}
-      <div class="vsr-mid">
-        <div class="vsr-mh">比賽結果</div>
-        <div class="vsr-tabs"><b class="on" data-t="stats">詳細數據</b><b data-t="gp">獎金明細</b></div>
-        <table class="vsr-tbl t-stats">${rows.map(([l, ic, a, b]) => `<tr><td>${a}</td><th><i>${ic}</i>${l}</th><td>${b}</td></tr>`).join('')}</table>
-        <table class="vsr-tbl t-gp" hidden>${CAT.map(([k, l]) => `<tr><td>${(me.byCat[k] || 0).toLocaleString()}</td><th>${l}</th><td>${(op.byCat[k] || 0).toLocaleString()}</td></tr>`).join('')}
-          <tr class="sum"><td>${me.gp.toLocaleString()}</td><th>總技巧獎金</th><td>${op.gp.toLocaleString()}</td></tr></table>
-      </div>
-      ${side('op', opName, v.cpuCharId, score(v.cpuStrokes, v.cpuResult), v.cpuResult === 'GIVE UP' ? '棄權' : v.cpuResult, op.gp, opOutcome)}
+  stage.innerHTML = `
+    <div class="rs-frame" style="${P(150, 128, 1570, 640)}"></div>
+    ${upperBody(myCh, 'left' + (v.outcome === 'lose' ? ' dim' : ''), -20, 40, 500, 801)}
+    ${upperBody(opCh, 'right flip' + (v.outcome === 'win' ? ' dim' : ''), 1390, 40, 500, 801)}
+    ${rsTitle('對戰結算', true)}
+    ${panel('me', myName, score(r.strokes, r.name), r.name === 'GIVE UP' ? '棄權' : r.name, me.gp, v.outcome, 300)}
+    ${panel('op', opName, score(v.cpuStrokes, v.cpuResult), v.cpuResult === 'GIVE UP' ? '棄權' : v.cpuResult, op.gp, opOutcome, 1190)}
+    <div class="rs-mh" style="${P(735, 262, 400, 70)}"><span>比賽結果</span></div>
+    <div class="rs-tabs" style="${P(735, 340, 400, 44)}"><b class="on" data-t="stats">詳細數據</b><b data-t="gp">獎金明細</b></div>
+    <div class="rs-tbl-wrap" style="${P(700, 390, 470, 300)}">
+      <table class="rs-tbl t-stats">${rows.map(([l, ic, a, b]) => `<tr><td>${a}</td><th><i>${ic}</i>${l}</th><td>${b}</td></tr>`).join('')}</table>
+      <table class="rs-tbl t-gp" hidden>${CAT.map(([k, l]) => `<tr><td>${(me.byCat[k] || 0).toLocaleString()}</td><th>${l}</th><td>${(op.byCat[k] || 0).toLocaleString()}</td></tr>`).join('')}
+        <tr class="sum"><td>${me.gp.toLocaleString()}</td><th>總技巧獎金</th><td>${op.gp.toLocaleString()}</td></tr></table>
     </div>
-    <div class="vsr-reason"><i>🏆</i>${reason}</div>
-    <div class="vsr-rw"><span>金幣 <b>+${rw.coins.toLocaleString()}</b></span>${rw.gpCoins ? `<span>（含技巧獎金轉換 +${rw.gpCoins}）</span>` : rw.isOnline ? '<span>勝負獎勵與技巧獎金轉換由伺服器確認後發放</span>' : ''}${rw.isOnline ? '' : `<span>帳號經驗 <b>+${rw.exp}</b></span>`}<span>帳號 Lv.${save.level}${rw.up ? ' <em>LEVEL UP!</em>' : ''}</span></div>
-    <details class="res-growth" data-growth>${growthHtml(rw.gx, rw.levels, rw.isOnline ? '伺服器確認中…' : '')}</details>
-    <div class="vsr-btns">
-      <button class="vb lobby" id="v-lobby"><i>⌂</i>返回大廳</button>
-      <button class="vb replay off" id="v-replay" aria-disabled="true"><i>▶</i>觀看回放<small>尚未開放</small></button>
-      <button class="vb again" id="v-again"><i>✕</i>再戰一場</button>
-      <button class="vb cont" id="v-cont"><i>👥</i>${v.level === 'online' ? '同場續戰' : '更換對手'}</button>
-    </div></div>`;
-  ov.querySelectorAll<HTMLElement>('.vsr-tabs b').forEach(b => b.addEventListener('pointerup', () => {
-    ov.querySelectorAll('.vsr-tabs b').forEach(x => x.classList.toggle('on', x === b));
-    (ov.querySelector('.t-stats') as HTMLElement).hidden = b.dataset.t !== 'stats';
-    (ov.querySelector('.t-gp') as HTMLElement).hidden = b.dataset.t !== 'gp';
-  }));
-  ov.querySelector('#v-lobby')!.addEventListener('pointerup', () => { disposeRound(); showLobby(); });
-  ov.querySelector('#v-replay')!.addEventListener('pointerup', () => toast('回放功能尚未開放', 1600));
-  const room = v.level === 'online' ? onlineRoom : null;
-  ov.querySelector('#v-again')!.addEventListener('pointerup', async () => {
-    if (v.level !== 'online') { startHole(false, lastMode.vs); return; }
-    if (!room) { showLobby(); return; }
-    // 線上：回到同一房間並立即準備（房主由房間畫面開始下一場）
-    disposeRound(); showLobby(); showOnlineRoom(room);
-    if (!room.isHost) { const rr = await room.ready(true, save.charId); if (!rr.ok) toast('準備失敗，請在房間畫面重試'); }
+    <div class="rs-reason" style="${P(330, 700, 1210, 58)}"><i>🏆</i>${reason}</div>
+    <button class="rs-growbtn" data-a="grow" style="${P(1380, 140, 330, 52)}" data-growlabel>${growLabel(rw.gx, rw.isOnline)}</button>
+    ${rsButtons(v.level === 'online' ? '同場續戰' : '更換對手', '再戰一場')}`;
+  // 角色成長頁（比賽結算）：由「角色成長」按鈕切換，可隨時返回對戰結果
+  const gpg = el('div', 'rs-stage rs-growth-page', ov) as HTMLElement; gpg.hidden = true;
+  gpg.innerHTML = growthPage({ r, mode: 'vs', outcome: v.outcome, coins: rw.coins, gpCoins: rw.gpCoins, newBest: false, gx: rw.gx, levels: rw.levels, isOnline: rw.isOnline })
+    + `<button class="rs-growbtn back" data-a="back" style="${P(1490, 30, 270, 52)}">◀ 對戰結果</button>`;
+  rsFit(ov);
+  rsCount(ov);
+  ov.addEventListener('pointerup', (e) => {
+    const t = e.target as HTMLElement;
+    const tab = t.closest('.rs-tabs b') as HTMLElement | null;
+    if (tab) {
+      A.sfxTick(true);
+      ov.querySelectorAll('.rs-tabs b').forEach(x => x.classList.toggle('on', x === tab));
+      (ov.querySelector('.t-stats') as HTMLElement).hidden = tab.dataset.t !== 'stats';
+      (ov.querySelector('.t-gp') as HTMLElement).hidden = tab.dataset.t !== 'gp';
+      return;
+    }
+    const a = (t.closest('[data-a]') as HTMLElement | null)?.dataset.a;
+    if (a === 'grow' || a === 'back') { A.sfxTick(a === 'grow'); stage.hidden = a === 'grow'; gpg.hidden = a !== 'grow'; }
   });
-  ov.querySelector('#v-cont')!.addEventListener('pointerup', () => {
-    if (v.level !== 'online') { disposeRound(); showLobby(); showVersusMenu(); return; }
-    if (!room) { showLobby(); return; }
-    disposeRound(); showLobby(); showOnlineRoom(room);    // 回到同一房間（可換角色、聊天後再開始）
+  const room = v.level === 'online' ? onlineRoom : null;
+  bindRsButtons(ov, {
+    lobby: () => { disposeRound(); showLobby(); },
+    again: async () => {
+      if (v.level !== 'online') { startHole(false, lastMode.vs); return; }
+      if (!room) { showLobby(); return; }
+      // 線上：回到同一房間並立即準備（房主由房間畫面開始下一場）
+      disposeRound(); showLobby(); showOnlineRoom(room);
+      if (!room.isHost) { const rr = await room.ready(true, save.charId); if (!rr.ok) toast('準備失敗，請在房間畫面重試'); }
+    },
+    cont: () => {
+      if (v.level !== 'online') { disposeRound(); showLobby(); showVersusMenu(); return; }
+      if (!room) { showLobby(); return; }
+      disposeRound(); showLobby(); showOnlineRoom(room);    // 回到同一房間（可換角色、聊天後再開始）
+    },
   });
 }
 
+// ---------- 結算畫面共用（依結算美術稿：設計座標 1870×841，等比縮放填滿螢幕） ----------
+/** 設計座標 → 樣式（--r 為每個設計單位的實際像素） */
+const P = (x: number, y: number, w: number, h: number) => `left:calc(${x}*var(--r));top:calc(${y}*var(--r));width:calc(${w}*var(--r));height:calc(${h}*var(--r))`;
+function rsOverlay(kind: 'solo' | 'vs') {
+  document.querySelectorAll('.overlay.rs2').forEach(o => o.remove());
+  const ov = el('div', `overlay result rs2 k-${kind}`, app);
+  el('div', 'rs-stage', ov);
+  rsFit(ov);
+  return ov;
+}
+function rsFit(ov: HTMLElement) {
+  const r = Math.min(innerWidth / 1870, innerHeight / 841);
+  ov.querySelectorAll<HTMLElement>('.rs-stage').forEach(st => { st.style.setProperty('--r', r + 'px'); st.style.width = 1870 * r + 'px'; st.style.height = 841 * r + 'px'; });
+}
+window.addEventListener('resize', () => document.querySelectorAll<HTMLElement>('.overlay.rs2').forEach(rsFit));
+/** 人物上半身：使用正式立繪，只顯示上半身（頭部完整、不裁切），身體中心依各角色量測值置中 */
+const BODY_CX: Record<string, number> = { alice: .35, futo: .47, haneu: .514, kain: .463, leo: .513, leon: .467, ruri: .476, sena: .447, shalin: .464, shota: .489, soma: .464, yukine: .484 };
+function upperBody(id: string, cls: string, x: number, y: number, w: number, h: number) {
+  const c = charById(id);
+  return `<div class="rs-ub ${cls}" style="${P(x, y, w, h)};--cx:${BODY_CX[id] ?? .5};--cc:${c.color}"><img src="${c.portrait}" alt="${c.name}"></div>`;
+}
+function rsTitle(t: string, logo: boolean) {
+  return `<div class="rs-title" style="${P(585, 0, 700, 150)}"><i class="wing l"></i><i class="wing r"></i><span>${t}</span>${logo ? '<img class="rs-logo" src="art/ui/logo_mid.webp" alt="飛天高球">' : ''}</div>`;
+}
+function rsButtons(contLabel: string, againLabel: string) {
+  return `<div class="rs-btns" style="${P(190, 768, 1490, 70)}">
+    <button class="rsb blue" data-b="lobby"><i class="ic home"></i>返回大廳</button>
+    <button class="rsb blue off" data-b="replay" aria-disabled="true"><i class="ic play"></i>觀看回放</button>
+    <button class="rsb gold" data-b="again"><i class="ic cross"></i>${againLabel}</button>
+    <button class="rsb blue" data-b="cont"><i class="ic team"></i>${contLabel}</button></div>`;
+}
+function bindRsButtons(ov: HTMLElement, h: { lobby: () => void; again: () => void; cont: () => void }) {
+  ov.querySelectorAll<HTMLElement>('[data-b]').forEach(b => b.addEventListener('pointerup', (e) => {
+    e.stopPropagation();
+    const k = b.dataset.b!;
+    if (k === 'replay') { A.sfxTick(false); toast('回放功能尚未開放', 1600); return; }
+    A.sfxTick(true);
+    (h as any)[k]?.();
+  }));
+}
+function rsCount(ov: HTMLElement) {
+  ov.querySelectorAll<HTMLElement>('[data-to]').forEach(b => {
+    const to = +b.dataset.to!, t0 = performance.now(), pre = b.dataset.pre ?? '+';
+    const step = (t: number) => { const k = Math.min(1, (t - t0) / 900); b.textContent = pre + Math.round(to * (1 - Math.pow(1 - k, 3))).toLocaleString(); if (k < 1) requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  });
+}
+const growLabel = (gx: MatchExp | null, online: boolean) => gx ? `角色成長 <b>+${gx.account.toLocaleString()} EXP</b> ▶` : online ? '角色成長　伺服器確認中… ▶' : '角色成長 ▶';
+/** 比賽結算（成長頁）：主角上半身、勝負／成績、總桿數、技巧獎金、出戰角色經驗成長、技巧紀錄、經驗明細、帳號經驗 */
+function growthPage(o: { r: HoleResult; mode: 'solo' | 'vs'; outcome?: 'win' | 'lose' | 'draw'; coins: number; gpCoins: number; newBest: boolean; gx: MatchExp | null; levels: GrantResult | null; isOnline: boolean }) {
+  const { r } = o, st = r.stats, diff = r.strokes - r.par;
+  const banner = o.mode === 'vs' ? (o.outcome === 'win' ? 'WIN' : o.outcome === 'lose' ? 'LOSE' : 'DRAW') : r.name === 'GIVE UP' ? 'GIVE UP' : r.name;
+  const good = o.mode === 'vs' ? o.outcome === 'win' : r.name !== 'GIVE UP' && diff <= 0;
+  const cnt = (cat: string, key?: string) => r.shotLog.reduce((n, s) => n + s.events.filter(e => e.cat === cat && (!key || e.key === key)).length, 0);
+  const rec: [string, string, number][] = [
+    ['🎯', '優異擊球', st?.perfects ?? r.perfects],
+    ['🔮', '特殊球技', (st?.specials ?? r.skillUsed) + (st?.spinShots ?? 0)],
+    ['🐦', 'Birdie', st?.birdies ?? 0],
+    ['🦅', 'Eagle', st?.eagles ?? 0],
+    ['⛳', '長距進洞', cnt('lucky') || ((st?.byCat?.lucky || 0) > 0 ? 1 : 0)],
+  ];
+  return `
+    <img class="rs-logo2" src="art/ui/logo_mid.webp" alt="飛天高球" style="${P(90, 8, 260, 96)}">
+    <div class="rs-frame" style="${P(315, 104, 1478, 612)}"></div>
+    ${upperBody(r.charId, 'left big', -40, 70, 520, 771)}
+    ${rsTitle('比賽結算', false)}
+    <div class="rs-ribbon big r-${good ? 'win' : o.mode === 'vs' && o.outcome === 'draw' ? 'draw' : 'lose'}" style="${P(370, 112, 410, 118)}"><span>${banner}</span></div>
+    ${o.newBest ? `<div class="rs-best" style="${P(400, 226, 340, 30)}">★ 新紀錄 NEW RECORD</div>` : ''}
+    <div class="rs-box sbox" style="${P(800, 126, 430, 96)}"><div class="bx-h">${o.mode === 'vs' ? '對戰結果' : `碧海晴灣 HOLE 1・PAR ${r.par}`}</div>
+      <div class="bx-v"><span>總桿數</span><b>${r.name === 'GIVE UP' ? '—' : r.strokes}</b><em class="${diff < 0 ? 'neg' : ''}">${r.name === 'GIVE UP' ? '' : `(${diff === 0 ? 'E' : (diff > 0 ? '+' : '') + diff})`}</em></div></div>
+    <div class="rs-box gp" style="${P(1262, 120, 510, 100)}"><span>技巧獎金</span><i class="coins"></i><b data-to="${st?.gp || 0}">+0</b><small>GP</small>
+      <div class="bx-coin">金幣 <b data-to="${o.coins}">+0</b>${o.gpCoins ? `（含技巧獎金轉換 +${o.gpCoins}）` : o.isOnline ? '（伺服器確認後發放）' : ''}</div></div>
+    <div data-growth2 class="rs-gwrap">${growthInner(o.gx, o.levels, o.isOnline ? '伺服器確認中…' : '')}</div>
+    <div class="rs-rec" style="${P(330, 606, 930, 104)}"><div class="rec-h"><i>🏅</i>本場主要<br>技巧紀錄</div>
+      ${rec.map(([ic, l, n]) => `<div class="rec-i"><i>${ic}</i><span>${l} <b>×${n}</b></span></div>`).join('')}</div>
+    ${rsButtons(o.mode === 'vs' ? (r.versus?.level === 'online' ? '同場續戰' : '更換對手') : '更換球手', o.mode === 'vs' ? '再戰一場' : '再打一次')}`;
+}
+/** 成長頁中會隨伺服器確認更新的部分：出戰角色經驗成長、經驗獲得明細、帳號經驗獲得 */
+function growthInner(gx: MatchExp | null, lv: GrantResult | null, note = '') {
+  const rank = ['1st', '2nd', '3rd'];
+  const chars = gx ? Object.entries(gx.perChar).slice(0, 3).map(([id, v], i) => {
+    const c = charById(id), l = lv?.chars[id], cp = save.chars?.[id];
+    const L = cp?.level ?? l?.to ?? 1, maxed = L >= PROG.charMaxLevel, need = charNeed(L), ex = cp?.exp ?? 0;
+    const up = !!l && l.to > l.from;
+    return `<div class="gc-row" style="--cc:${c.color}"><div class="gc-av"><img src="${c.avatar}" alt=""><i>${rank[i]}</i><b>${c.name}</b></div>
+      <div class="gc-mid"><div class="gc-lv">${l ? `Lv.${l.from}${up ? `<i>»»</i><em>Lv.${l.to}</em>` : '<small>（未升級）</small>'}` : `Lv.${L}`}</div>
+        <div class="gc-ex"><span>經驗值　${maxed ? 'MAX' : `${ex.toLocaleString()} / ${need.toLocaleString()}`}</span><b>${maxed ? '已滿級' : `+${v.total.toLocaleString()} EXP`}</b></div>
+        <div class="gc-bar"><i style="width:${maxed ? 100 : ex / need * 100}%"></i></div></div>
+      ${l?.points ? `<div class="gc-pt"><small>獲得能力點數</small><b>+${l.points}<u>PT</u></b></div>` : '<div></div>'}</div>`;
+  }).join('') : `<div class="gc-note">${note || '練習場的經驗依每一桿即時發放'}</div>`;
+  const bonus = gx ? gx.total - Math.round(gx.base + gx.skill) : 0;
+  const aL = save.level, aNeed = expToNext(aL), aUp = !!lv && lv.account.to > lv.account.from;
+  return `
+    <div class="rs-pan chars" style="${P(330, 236, 930, 362)}"><div class="pan-h"><i>⛳</i>出戰角色經驗成長</div>${chars}</div>
+    <div class="rs-pan det" style="${P(1272, 236, 500, 250)}"><div class="pan-h"><i class="expi">EXP</i>經驗獲得明細</div>
+      ${gx ? `<ul><li><i>🏆</i><span>比賽基礎經驗</span><b>+${Math.round(gx.base).toLocaleString()}</b></li>
+        ${bonus > 0 ? `<li><i>✨</i><span>${gx.multLabel ? gx.multLabel.replace(/ ×([\d.]+)/, (_, m) => `加成（${Math.round(+m * 100)}%）`) : '名次加成'}</span><b>+${bonus.toLocaleString()}</b></li>` : ''}
+        <li><i>⭐</i><span>技巧額外經驗</span><b>+${gx.skill.toLocaleString()}</b></li></ul>
+        <div class="det-sum"><span>總獲得角色經驗</span><b>+${gx.total.toLocaleString()}</b></div>` : `<div class="gc-note">${note || '本場不計比賽經驗'}</div>`}</div>
+    <div class="rs-pan acct" style="${P(1272, 498, 500, 212)}"><div class="pan-h"><i class="expi">EXP</i>帳號經驗獲得</div>
+      <div class="ac-row"><img src="${rankArt(acctTier(aL))}" alt=""><div><div class="ac-lv"><small>${titleFor(aL)}</small>${aUp ? `Lv.${lv!.account.from}<i>»»</i><em>Lv.${lv!.account.to}</em>` : `Lv.${aL}`}</div>
+        <div class="gc-ex"><span>經驗值　${save.exp.toLocaleString()} / ${aNeed.toLocaleString()}</span><b>${gx ? `+${gx.account.toLocaleString()} EXP` : ''}</b></div>
+        <div class="gc-bar"><i style="width:${aL >= PROG.acctMaxLevel ? 100 : save.exp / aNeed * 100}%"></i></div></div></div></div>`;
+}
 // ---------- 啟動 ----------
 const params = new URLSearchParams(location.search);
 (async () => {
@@ -689,7 +854,7 @@ async function showOnlineLobby(code?: string) {
   modal('線上對戰', `
     <p class="note">${authMod?.acct.kind === 'account' ? `以正式帳號連線（${authMod.maskEmail(authMod.acct.email)}）` : '以訪客身分連線（綁定信箱後可跨裝置使用同一個玩家）'}。出戰角色：<b>${charById(save.charId).name}</b>　暱稱：<b>${esc(save.name)}</b></p>
     <div class="row4 net-row"><div class="pbtn gold" id="n-create">建立房間</div><label class="opt"><input type="checkbox" id="n-pub"> 公開房間</label>
-      <input id="n-code" class="net-code" maxlength="6" placeholder="房間代碼" value="${code || ''}"><div class="pbtn" id="n-join">加入</div></div>
+      <input id="n-code" class="net-code" maxlength="6" placeholder="房間代碼" value="${code || ''}" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go"><div class="pbtn" id="n-join">加入</div></div>
     <h4 class="vs-h">公開房間 <span class="pbtn mini" id="n-ref">重新整理</span></h4>
     <div class="net-list" id="n-list"><small>讀取中…</small></div>`,
     (m) => {
@@ -713,6 +878,8 @@ async function showOnlineLobby(code?: string) {
         else if (t.closest('#n-ref')) loadList();
         else { const it = t.closest('[data-code]') as HTMLElement | null; if (it) enter('join', it.dataset.code); }
       });
+      // 鍵盤上的「前往」直接加入房間
+      (m.querySelector('#n-code') as HTMLInputElement).addEventListener('keydown', (e) => { if (e.key === 'Enter') { (e.target as HTMLInputElement).blur(); enter('join', (e.target as HTMLInputElement).value.trim()); } });
       if (code) enter('join', code);
     });
 }
